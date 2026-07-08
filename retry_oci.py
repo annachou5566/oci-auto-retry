@@ -122,10 +122,16 @@ def try_launch(compute_client, compartment_id, cfg):
         print("👉 Vào Oracle Console → Compute → Instances để xem, đợi 1-2 phút để chuyển sang Running.")
     except oci.exceptions.ServiceError as e:
         msg = str(e.message or "")
-        if "Out of host capacity" in msg or "Out of capacity" in msg:
-            print(f"⏳ [{shape}] Vẫn chưa có chỗ trống (bình thường, sẽ tự thử lại theo lịch).")
+        expected_temporary = (
+            "Out of host capacity" in msg
+            or "Out of capacity" in msg
+            or "Too many requests" in msg
+            or e.status == 429
+        )
+        if expected_temporary:
+            print(f"⏳ [{shape}] Chưa tạo được lần này (hết chỗ hoặc bị giới hạn tần suất — bình thường, thử lại sau).")
         else:
-            print(f"❌ [{shape}] Lỗi không mong đợi — cần bạn kiểm tra lại config/secrets: {msg}")
+            print(f"❌ [{shape}] Lỗi thật cần bạn kiểm tra lại config/secrets: {msg}")
             global HAD_REAL_ERROR
             HAD_REAL_ERROR = True
 
