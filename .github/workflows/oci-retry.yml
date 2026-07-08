@@ -2,7 +2,7 @@ name: OCI Auto Retry — Ampere A1
 
 on:
   schedule:
-    - cron: '*/15 * * * *'   # thử lại mỗi 15 phút
+    - cron: '*/20 * * * *'   # thử lại mỗi 20 phút (giãn ra để tránh bị Oracle rate-limit)
   workflow_dispatch: {}       # cho phép bấm "Run workflow" thủ công để test ngay
 
 permissions:
