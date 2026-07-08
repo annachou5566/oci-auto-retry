@@ -16,10 +16,25 @@ import os
 import sys
 import oci
 
-SHAPE = "VM.Standard.A1.Flex"
-OCPUS = 2
-MEMORY_GB = 12
-DISPLAY_NAME = "main-server-auto"
+# Danh sách các shape muốn thử tạo, theo thứ tự ưu tiên.
+# Mỗi lần chạy sẽ thử LẦN LƯỢT từng cái — cái nào đã có máy rồi thì bỏ qua,
+# cái nào chưa có thì thử tạo.
+CONFIGS = [
+    {
+        "shape": "VM.Standard.A1.Flex",
+        "ocpus": 2,
+        "memory_gb": 12,
+        "os_version_must_contain": "aarch64",
+        "display_name": "main-server-auto",
+    },
+    {
+        "shape": "VM.Standard.E2.1.Micro",
+        "ocpus": None,          # shape cố định, không cần custom OCPU/RAM
+        "memory_gb": None,
+        "os_version_must_contain": None,   # không được chứa "aarch64" (x86)
+        "display_name": "micro-server-auto",
+    },
+]
 
 
 def build_config():
@@ -37,52 +52,50 @@ def build_config():
     }
 
 
-def already_has_instance(compute_client, compartment_id):
+def already_has_instance(compute_client, compartment_id, shape):
     instances = compute_client.list_instances(compartment_id=compartment_id).data
     for inst in instances:
-        if inst.shape == SHAPE and inst.lifecycle_state in (
+        if inst.shape == shape and inst.lifecycle_state in (
             "RUNNING", "PROVISIONING", "STARTING"
         ):
-            print(f"✅ Đã có instance rồi: {inst.display_name} ({inst.lifecycle_state}) — không cần tạo thêm.")
+            print(f"✅ [{shape}] Đã có instance rồi: {inst.display_name} ({inst.lifecycle_state}) — bỏ qua.")
             return True
     return False
 
 
-def find_image_id(compute_client, compartment_id):
+def find_image_id(compute_client, compartment_id, shape, must_contain):
     images = compute_client.list_images(
         compartment_id=compartment_id,
         operating_system="Canonical Ubuntu",
-        shape=SHAPE,
+        shape=shape,
     ).data
-    # Ưu tiên bản 24.04 Minimal aarch64, nếu không có thì lấy bản đầu tiên khớp shape
     for img in images:
-        if "24.04 Minimal aarch64" in img.operating_system_version:
-            return img.id
+        version = img.operating_system_version or ""
+        if must_contain:
+            if "24.04 Minimal" in version and must_contain in version:
+                return img.id
+        else:
+            if "24.04 Minimal" in version and "aarch64" not in version:
+                return img.id
     if images:
-        print(f"⚠️  Không thấy đúng bản 24.04 Minimal aarch64, dùng tạm: {images[0].display_name}")
+        print(f"⚠️  [{shape}] Không thấy đúng bản 24.04 Minimal mong muốn, dùng tạm: {images[0].display_name}")
         return images[0].id
-    raise RuntimeError("Không tìm thấy Image nào tương thích với shape A1.Flex")
+    raise RuntimeError(f"Không tìm thấy Image nào tương thích với shape {shape}")
 
 
-def main():
-    config = build_config()
-    compute_client = oci.core.ComputeClient(config)
-    compartment_id = config["tenancy"]
+def try_launch(compute_client, compartment_id, cfg):
+    shape = cfg["shape"]
 
-    if already_has_instance(compute_client, compartment_id):
-        sys.exit(0)
+    if already_has_instance(compute_client, compartment_id, shape):
+        return
 
-    image_id = find_image_id(compute_client, compartment_id)
+    image_id = find_image_id(compute_client, compartment_id, shape, cfg["os_version_must_contain"])
 
-    launch_details = oci.core.models.LaunchInstanceDetails(
+    kwargs = dict(
         availability_domain=os.environ["OCI_AVAILABILITY_DOMAIN"],
         compartment_id=compartment_id,
-        shape=SHAPE,
-        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-            ocpus=OCPUS,
-            memory_in_gbs=MEMORY_GB,
-        ),
-        display_name=DISPLAY_NAME,
+        shape=shape,
+        display_name=cfg["display_name"],
         source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=image_id),
         create_vnic_details=oci.core.models.CreateVnicDetails(
             subnet_id=os.environ["OCI_SUBNET_ID"],
@@ -91,9 +104,18 @@ def main():
         metadata={"ssh_authorized_keys": os.environ["OCI_SSH_PUBLIC_KEY"]},
     )
 
+    # Chỉ shape "Flex" mới cần/được phép truyền shape_config
+    if cfg["ocpus"] is not None:
+        kwargs["shape_config"] = oci.core.models.LaunchInstanceShapeConfigDetails(
+            ocpus=cfg["ocpus"],
+            memory_in_gbs=cfg["memory_gb"],
+        )
+
+    launch_details = oci.core.models.LaunchInstanceDetails(**kwargs)
+
     try:
         result = compute_client.launch_instance(launch_details)
-        print("🎉 THÀNH CÔNG! Instance đã được tạo:")
+        print(f"🎉 [{shape}] THÀNH CÔNG! Instance đã được tạo:")
         print(f"   Name: {result.data.display_name}")
         print(f"   State: {result.data.lifecycle_state}")
         print(f"   OCID: {result.data.id}")
@@ -101,11 +123,25 @@ def main():
     except oci.exceptions.ServiceError as e:
         msg = str(e.message or "")
         if "Out of host capacity" in msg or "Out of capacity" in msg:
-            print(f"⏳ Vẫn chưa có chỗ trống (bình thường, sẽ tự thử lại theo lịch): {msg}")
-            sys.exit(0)
+            print(f"⏳ [{shape}] Vẫn chưa có chỗ trống (bình thường, sẽ tự thử lại theo lịch).")
         else:
-            print(f"❌ Lỗi không mong đợi — cần bạn kiểm tra lại config/secrets: {msg}")
-            sys.exit(1)
+            print(f"❌ [{shape}] Lỗi không mong đợi — cần bạn kiểm tra lại config/secrets: {msg}")
+            global HAD_REAL_ERROR
+            HAD_REAL_ERROR = True
+
+
+HAD_REAL_ERROR = False
+
+
+def main():
+    config = build_config()
+    compute_client = oci.core.ComputeClient(config)
+    compartment_id = config["tenancy"]
+
+    for cfg in CONFIGS:
+        try_launch(compute_client, compartment_id, cfg)
+
+    sys.exit(1 if HAD_REAL_ERROR else 0)
 
 
 if __name__ == "__main__":
