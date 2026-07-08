@@ -14,6 +14,7 @@ Thiết kế để chạy qua GitHub Actions theo lịch (mỗi 15 phút).
 
 import os
 import sys
+import time
 import oci
 
 # Danh sách các shape muốn thử tạo, theo thứ tự ưu tiên.
@@ -122,14 +123,10 @@ def try_launch(compute_client, compartment_id, cfg):
         print("👉 Vào Oracle Console → Compute → Instances để xem, đợi 1-2 phút để chuyển sang Running.")
     except oci.exceptions.ServiceError as e:
         msg = str(e.message or "")
-        expected_temporary = (
-            "Out of host capacity" in msg
-            or "Out of capacity" in msg
-            or "Too many requests" in msg
-            or e.status == 429
-        )
-        if expected_temporary:
-            print(f"⏳ [{shape}] Chưa tạo được lần này (hết chỗ hoặc bị giới hạn tần suất — bình thường, thử lại sau).")
+        if "Out of host capacity" in msg or "Out of capacity" in msg:
+            print(f"⏳ [{shape}] Hết chỗ trống thật sự (Out of capacity) — bình thường, thử lại sau.")
+        elif "Too many requests" in msg or e.status == 429:
+            print(f"🚦 [{shape}] Bị Oracle giới hạn tần suất (rate-limit) — KHÔNG rõ có chỗ trống hay không, thử lại sau.")
         else:
             print(f"❌ [{shape}] Lỗi thật cần bạn kiểm tra lại config/secrets: {msg}")
             global HAD_REAL_ERROR
@@ -144,7 +141,9 @@ def main():
     compute_client = oci.core.ComputeClient(config)
     compartment_id = config["tenancy"]
 
-    for cfg in CONFIGS:
+    for i, cfg in enumerate(CONFIGS):
+        if i > 0:
+            time.sleep(5)   # nghỉ giữa 2 lần gọi API để giảm khả năng bị rate-limit
         try_launch(compute_client, compartment_id, cfg)
 
     sys.exit(1 if HAD_REAL_ERROR else 0)
