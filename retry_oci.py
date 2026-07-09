@@ -15,7 +15,26 @@ Thiết kế để chạy qua GitHub Actions theo lịch (mỗi 15 phút).
 import os
 import sys
 import time
+import urllib.request
+import urllib.parse
 import oci
+
+
+def notify_telegram(text):
+    """Gửi thông báo Telegram — chỉ gọi khi THÀNH CÔNG. Lỗi ở đây không làm crash script."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        print("⚠️  Chưa cấu hình Telegram secrets, bỏ qua bước thông báo.")
+        return
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode()
+        req = urllib.request.Request(url, data=data)
+        urllib.request.urlopen(req, timeout=10)
+        print("📩 Đã gửi thông báo Telegram.")
+    except Exception as e:
+        print(f"⚠️  Gửi Telegram thất bại (không ảnh hưởng kết quả chính): {e}")
 
 # Danh sách các shape muốn thử tạo, theo thứ tự ưu tiên.
 # Mỗi lần chạy sẽ thử LẦN LƯỢT từng cái — cái nào đã có máy rồi thì bỏ qua,
@@ -121,6 +140,13 @@ def try_launch(compute_client, compartment_id, cfg):
         print(f"   State: {result.data.lifecycle_state}")
         print(f"   OCID: {result.data.id}")
         print("👉 Vào Oracle Console → Compute → Instances để xem, đợi 1-2 phút để chuyển sang Running.")
+        notify_telegram(
+            f"🎉 Đã tạo thành công Oracle instance!\n"
+            f"Shape: {shape}\n"
+            f"Name: {result.data.display_name}\n"
+            f"State: {result.data.lifecycle_state}\n"
+            f"Vào Oracle Console để kiểm tra nhé."
+        )
     except oci.exceptions.ServiceError as e:
         msg = str(e.message or "")
         if "Out of host capacity" in msg or "Out of capacity" in msg:
