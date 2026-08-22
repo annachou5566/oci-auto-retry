@@ -1,15 +1,15 @@
 """
 retry_oci.py
 ────────────────────────────────────────────────────────────────
-Thử tạo Oracle Ampere A1.Flex instance (2 OCPU / 12GB).
-Thiết kế để chạy qua GitHub Actions theo lịch (mỗi 15 phút).
+Thử tạo các Oracle Always Free compute target theo thứ tự ưu tiên.
+Thiết kế để chạy định kỳ qua GitHub Actions.
 
-- Nếu instance A1.Flex đã tồn tại (RUNNING/PROVISIONING) → không làm gì, thoát.
-- Nếu chưa có, thử launch 1 lần:
-    - Thành công → in thông tin, thoát.
-    - Lỗi "Out of capacity" → đây là điều BÌNH THƯỜNG, thoát với mã 0
-      (để không làm workflow báo đỏ liên tục, tránh gây nhiễu).
-    - Lỗi khác (auth sai, config sai...) → thoát với mã 1 để bạn để ý.
+- Mỗi target có target_count rõ ràng.
+- Instance cùng shape ở mọi trạng thái chưa TERMINATED đều được tính là đang chiếm quota.
+- Nếu đã đủ target_count → bỏ qua target đó.
+- Nếu còn thiếu → mỗi workflow run chỉ thử launch 1 instance cho target đó.
+- Lỗi "Out of capacity" là điều bình thường và không làm workflow đỏ.
+- Lỗi auth/config khác được đánh dấu để workflow báo lỗi.
 """
 
 import os
@@ -36,9 +36,7 @@ def notify_telegram(text):
     except Exception as e:
         print(f"⚠️  Gửi Telegram thất bại (không ảnh hưởng kết quả chính): {e}")
 
-# Danh sách các shape muốn thử tạo, theo thứ tự ưu tiên.
-# Mỗi lần chạy sẽ thử LẦN LƯỢT từng cái — cái nào đã có máy rồi thì bỏ qua,
-# cái nào chưa có thì thử tạo.
+
 CONFIGS = [
     {
         "shape": "VM.Standard.A1.Flex",
@@ -46,13 +44,15 @@ CONFIGS = [
         "memory_gb": 12,
         "os_version_must_contain": "aarch64",
         "display_name": "main-server-auto",
+        "target_count": 1,
     },
     {
         "shape": "VM.Standard.E2.1.Micro",
-        "ocpus": None,          # shape cố định, không cần custom OCPU/RAM
+        "ocpus": None,
         "memory_gb": None,
-        "os_version_must_contain": None,   # không được chứa "aarch64" (x86)
+        "os_version_must_contain": None,
         "display_name": "micro-server-auto",
+        "target_count": 2,
     },
 ]
 
@@ -72,15 +72,26 @@ def build_config():
     }
 
 
-def already_has_instance(compute_client, compartment_id, shape):
+def existing_instances_for_shape(compute_client, compartment_id, shape):
     instances = compute_client.list_instances(compartment_id=compartment_id).data
-    for inst in instances:
-        if inst.shape == shape and inst.lifecycle_state in (
-            "RUNNING", "PROVISIONING", "STARTING"
-        ):
-            print(f"✅ [{shape}] Đã có instance rồi: {inst.display_name} ({inst.lifecycle_state}) — bỏ qua.")
-            return True
-    return False
+    active = [
+        inst
+        for inst in instances
+        if inst.shape == shape and inst.lifecycle_state != "TERMINATED"
+    ]
+    active.sort(key=lambda inst: ((inst.display_name or ""), inst.id))
+    return active
+
+
+def next_display_name(base_name, existing):
+    existing_names = {inst.display_name for inst in existing if inst.display_name}
+    if base_name not in existing_names:
+        return base_name
+
+    suffix = 2
+    while f"{base_name}-{suffix}" in existing_names:
+        suffix += 1
+    return f"{base_name}-{suffix}"
 
 
 def find_image_id(compute_client, compartment_id, shape, must_contain):
@@ -105,17 +116,37 @@ def find_image_id(compute_client, compartment_id, shape, must_contain):
 
 def try_launch(compute_client, compartment_id, cfg):
     shape = cfg["shape"]
+    target_count = cfg["target_count"]
+    existing = existing_instances_for_shape(compute_client, compartment_id, shape)
 
-    if already_has_instance(compute_client, compartment_id, shape):
+    if len(existing) >= target_count:
+        summary = ", ".join(
+            f"{inst.display_name} ({inst.lifecycle_state})" for inst in existing
+        )
+        print(
+            f"✅ [{shape}] Đã đủ {len(existing)}/{target_count} instance"
+            f"{': ' + summary if summary else ''} — bỏ qua."
+        )
         return
 
-    image_id = find_image_id(compute_client, compartment_id, shape, cfg["os_version_must_contain"])
+    display_name = next_display_name(cfg["display_name"], existing)
+    print(
+        f"🔎 [{shape}] Hiện có {len(existing)}/{target_count}; "
+        f"thử tạo thêm 1 instance: {display_name}"
+    )
+
+    image_id = find_image_id(
+        compute_client,
+        compartment_id,
+        shape,
+        cfg["os_version_must_contain"],
+    )
 
     kwargs = dict(
         availability_domain=os.environ["OCI_AVAILABILITY_DOMAIN"],
         compartment_id=compartment_id,
         shape=shape,
-        display_name=cfg["display_name"],
+        display_name=display_name,
         source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=image_id),
         create_vnic_details=oci.core.models.CreateVnicDetails(
             subnet_id=os.environ["OCI_SUBNET_ID"],
@@ -124,7 +155,6 @@ def try_launch(compute_client, compartment_id, cfg):
         metadata={"ssh_authorized_keys": os.environ["OCI_SSH_PUBLIC_KEY"]},
     )
 
-    # Chỉ shape "Flex" mới cần/được phép truyền shape_config
     if cfg["ocpus"] is not None:
         kwargs["shape_config"] = oci.core.models.LaunchInstanceShapeConfigDetails(
             ocpus=cfg["ocpus"],
@@ -139,7 +169,7 @@ def try_launch(compute_client, compartment_id, cfg):
         print(f"   Name: {result.data.display_name}")
         print(f"   State: {result.data.lifecycle_state}")
         print(f"   OCID: {result.data.id}")
-        print("👉 Vào Oracle Console → Compute → Instances để xem, đợi 1-2 phút để chuyển sang Running.")
+        print("👉 Vào Oracle Console → Compute → Instances để kiểm tra, đợi 1-2 phút để chuyển sang Running.")
         notify_telegram(
             f"🎉 Đã tạo thành công Oracle instance!\n"
             f"Shape: {shape}\n"
@@ -169,7 +199,7 @@ def main():
 
     for i, cfg in enumerate(CONFIGS):
         if i > 0:
-            time.sleep(5)   # nghỉ giữa 2 lần gọi API để giảm khả năng bị rate-limit
+            time.sleep(5)
         try_launch(compute_client, compartment_id, cfg)
 
     sys.exit(1 if HAD_REAL_ERROR else 0)
