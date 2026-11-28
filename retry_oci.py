@@ -5,6 +5,7 @@ import tempfile
 import subprocess
 import uuid
 import time
+import traceback
 import urllib.request
 import urllib.parse
 import oci
@@ -17,6 +18,7 @@ NOTIFIED = "oci-hunter-notified"
 
 
 def all_rows(method, *args, **kwargs):
+    print('OCI_READ:', method.__name__, flush=True)
     return oci.pagination.list_call_get_all_results(method, *args, **kwargs).data
 
 
@@ -72,11 +74,11 @@ def inventory(identity, compute, storage, tenancy, ads):
         for inst in all_rows(compute.list_instances, compartment):
             if active(inst):
                 instances[inst.id] = inst
-        for vol in all_rows(storage.list_volumes, compartment):
+        for vol in all_rows(storage.list_volumes, compartment_id=compartment):
             if active(vol):
                 volumes[vol.id] = vol
         for ad in ads:
-            for vol in all_rows(storage.list_boot_volumes, ad, compartment):
+            for vol in all_rows(storage.list_boot_volumes, availability_domain=ad, compartment_id=compartment):
                 if active(vol):
                     volumes[vol.id] = vol
     size = sum(int(v.size_in_gbs) for v in volumes.values())
@@ -127,10 +129,12 @@ def run(cfg, mode, key, fingerprint):
     compute = oci.core.ComputeClient(cfg)
     network = oci.core.VirtualNetworkClient(cfg)
     storage = oci.core.BlockstorageClient(cfg)
-    homes = [r.region_name for r in all_rows(identity.list_region_subscriptions, tenancy) if r.is_home_region]
+    print('OCI_READ: list_region_subscriptions', flush=True)
+    homes = [r.region_name for r in identity.list_region_subscriptions(tenancy_id=tenancy).data if r.is_home_region]
     if homes != [cfg["region"]]:
         raise ValueError("Configured region is not the verified home region.")
-    ads = [a.name for a in all_rows(identity.list_availability_domains, tenancy)]
+    print('OCI_READ: list_availability_domains', flush=True)
+    ads = [a.name for a in identity.list_availability_domains(compartment_id=tenancy).data]
     instances, volume_gb = inventory(identity, compute, storage, tenancy, ads)
     arms = [i for i in instances if i.shape == SHAPE]
     micros = sum(i.shape == "VM.Standard.E2.1.Micro" for i in instances)
@@ -221,4 +225,6 @@ if __name__ == "__main__":
         sys.exit(1)
     except Exception as e:
         print("UNEXPECTED_ERROR:", type(e).__name__)
+        for frame in traceback.extract_tb(e.__traceback__):
+            print(f"ERROR_FRAME: {os.path.basename(frame.filename)}:{frame.lineno} {frame.name}")
         sys.exit(1)

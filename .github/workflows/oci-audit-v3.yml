@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/oci-audit-v3.yml'
+      - 'retry_oci.py'
 permissions:
   contents: read
 # Read-only audit: no concurrency lock needed; live provisioning stays disabled.
