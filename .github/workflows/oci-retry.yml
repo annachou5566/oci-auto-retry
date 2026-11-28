@@ -1,6 +1,12 @@
 name: OCI Hunter — ARM Free Tier
 on:
   workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - 'retry_oci.py'
+      - '.github/workflows/oci-retry.yml'
+      - 'requirements.txt'
 permissions:
   contents: read
 concurrency:
