@@ -1,14 +1,6 @@
 name: OCI Hunter — ARM Free Tier
 on:
-  schedule:
-    - cron: '17,47 * * * *'
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: 'audit = read-only; hunt = attempt one A1 launch'
-        type: choice
-        options: [audit, hunt]
-        default: audit
+  workflow_dispatch: {}
 permissions:
   contents: read
 concurrency:
@@ -27,9 +19,21 @@ jobs:
           python-version: '3.11'
       - run: pip install -r requirements.txt
       - run: python -m py_compile retry_oci.py
-      - name: OCI Hunter
+      - name: Verify new SSH public key
         env:
-          OCI_HUNTER_MODE: ${{ github.event_name == 'schedule' && 'hunt' || inputs.mode || 'audit' }}
+          HUNTER_PUBLIC_KEY: ${{ secrets.OCI_HUNTER_SSH_PUBLIC_KEY }}
+        run: |
+          set -eu
+          test -n "$HUNTER_PUBLIC_KEY" || { echo 'NEW_SSH_SECRET_MISSING'; exit 1; }
+          keyfile=$(mktemp)
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s\n' "$HUNTER_PUBLIC_KEY" > "$keyfile"
+          fp=$(ssh-keygen -lf "$keyfile" -E sha256 | awk '{print $2}')
+          test "$fp" = 'SHA256:o1PT593yLQH9TpkEEaoDV3RQvDJ/V9fYRNB0yQbp0p0' || { echo 'SSH_FINGERPRINT_MISMATCH'; exit 1; }
+          echo "SSH_FINGERPRINT_OK: $fp"
+      - name: OCI Hunter — read-only audit
+        env:
+          OCI_HUNTER_MODE: audit
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
