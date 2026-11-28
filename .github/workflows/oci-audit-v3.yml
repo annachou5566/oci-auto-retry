@@ -1,0 +1,49 @@
+name: OCI Hunter V3 — Audit
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/oci-audit-v3.yml'
+permissions:
+  contents: read
+# Read-only audit: no concurrency lock needed; live provisioning stays disabled.
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python -m py_compile retry_oci.py
+      - name: Verify new SSH public key
+        env:
+          HUNTER_PUBLIC_KEY: ${{ secrets.OCI_HUNTER_SSH_PUBLIC_KEY }}
+        run: |
+          set -eu
+          test -n "$HUNTER_PUBLIC_KEY" || { echo 'NEW_SSH_SECRET_MISSING'; exit 1; }
+          keyfile=$(mktemp)
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s\n' "$HUNTER_PUBLIC_KEY" > "$keyfile"
+          fp=$(ssh-keygen -lf "$keyfile" -E sha256 | awk '{print $2}')
+          test "$fp" = 'SHA256:o1PT593yLQH9TpkEEaoDV3RQvDJ/V9fYRNB0yQbp0p0' || { echo 'SSH_FINGERPRINT_MISMATCH'; exit 1; }
+          echo "SSH_FINGERPRINT_OK: $fp"
+      - name: OCI Hunter — read-only audit
+        env:
+          OCI_HUNTER_MODE: audit
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
+          OCI_AVAILABILITY_DOMAIN: ${{ secrets.OCI_AVAILABILITY_DOMAIN }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_HUNTER_SSH_PUBLIC_KEY: ${{ secrets.OCI_HUNTER_SSH_PUBLIC_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python retry_oci.py
