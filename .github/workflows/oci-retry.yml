@@ -9,9 +9,7 @@ on:
       - 'requirements.txt'
 permissions:
   contents: read
-concurrency:
-  group: oci-retry
-  cancel-in-progress: false
+# Read-only audit: no concurrency lock needed; live provisioning stays disabled.
 jobs:
   retry:
     runs-on: ubuntu-latest
