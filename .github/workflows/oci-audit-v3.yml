@@ -1,16 +1,31 @@
-name: OCI Hunter V3 — Audit
+name: OCI Hunter V3 — Deployment
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Audit or bounded ARM deployment'
+        type: choice
+        options: [audit, hunt]
+        default: audit
+      deadline:
+        description: 'UTC deployment deadline ending in Z (max 7 days)'
+        type: string
+        required: false
+        default: ''
   push:
     branches: [main]
     paths:
       - '.github/workflows/oci-audit-v3.yml'
       - 'retry_oci.py'
+      - 'requirements.txt'
+      - 'tests/test_retry_oci.py'
 permissions:
   contents: read
-# Read-only audit: no concurrency lock needed; live provisioning stays disabled.
+concurrency:
+  group: oci-v3-deployment
+  cancel-in-progress: false
 jobs:
-  audit:
+  deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -22,6 +37,7 @@ jobs:
           python-version: '3.11'
       - run: pip install -r requirements.txt
       - run: python -m py_compile retry_oci.py
+      - run: python -m unittest discover -s tests -v
       - name: Verify new SSH public key
         env:
           HUNTER_PUBLIC_KEY: ${{ secrets.OCI_HUNTER_SSH_PUBLIC_KEY }}
@@ -34,9 +50,10 @@ jobs:
           fp=$(ssh-keygen -lf "$keyfile" -E sha256 | awk '{print $2}')
           test "$fp" = 'SHA256:o1PT593yLQH9TpkEEaoDV3RQvDJ/V9fYRNB0yQbp0p0' || { echo 'SSH_FINGERPRINT_MISMATCH'; exit 1; }
           echo "SSH_FINGERPRINT_OK: $fp"
-      - name: OCI Hunter — read-only audit
+      - name: OCI Hunter — guarded deployment or audit
         env:
-          OCI_HUNTER_MODE: audit
+          OCI_HUNTER_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'audit' }}
+          OCI_HUNTER_DEADLINE: ${{ inputs.deadline || '' }}
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}

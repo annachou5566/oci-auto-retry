@@ -1,0 +1,78 @@
+import os
+import unittest
+from datetime import datetime, timezone, timedelta
+from types import SimpleNamespace as NS
+from unittest.mock import patch, MagicMock
+import retry_oci as h
+
+
+class Guards(unittest.TestCase):
+    def test_window(self):
+        now = datetime(2026, 11, 28, tzinfo=timezone.utc)
+        self.assertEqual(h.hunt_deadline("2026-12-05T00:00:00Z", now), now + timedelta(days=7))
+        for bad in ("", "2026-12-06T00:00:00Z", "2026-12-05"):
+            with self.assertRaises(ValueError):
+                h.hunt_deadline(bad, now)
+
+    def test_expired_window_no_api(self):
+        with patch.dict(os.environ, {"OCI_HUNTER_MODE":"hunt","GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch","OCI_HUNTER_DEADLINE":"2000-01-01T00:00:00Z"}), patch.object(h, "run") as run:
+            h.main()
+            run.assert_not_called()
+
+    def test_no_live_on_push(self):
+        with patch.dict(os.environ, {"OCI_HUNTER_MODE":"hunt","GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"push"}), patch.object(h, "run") as run:
+            with self.assertRaises(ValueError):
+                h.main()
+            run.assert_not_called()
+
+    def test_capacity_and_rate_limit(self):
+        self.assertEqual(h.launch_error(NS(status=429, message="Too many requests")), "RATE_LIMIT")
+        self.assertEqual(h.launch_error(NS(status=500, message="Out of host capacity")), "NO_CAPACITY")
+        self.assertEqual(h.launch_error(NS(status=401, message="Invalid key")), "UNKNOWN_OR_CONFIG")
+
+    def exercise(self, mode, arms=(), storage=94):
+        identity, compute, network, block = (MagicMock() for _ in range(4))
+        identity.list_region_subscriptions.return_value.data = [NS(region_name="test-region",is_home_region=True)]
+        identity.list_availability_domains.return_value.data = [NS(name="AD")]
+        network.get_subnet.return_value.data = NS(lifecycle_state="AVAILABLE",prohibit_public_ip_on_vnic=False,availability_domain=None)
+        compute.list_images.return_value.data = [NS(compartment_id=None,display_name="Canonical-Ubuntu-24.04-Minimal-aarch64-test",id="image")]
+        compute.list_shapes.return_value.data = [NS(shape=h.SHAPE)]
+        compute.launch_instance.return_value.data = NS(id="instance")
+        compute.get_instance.return_value.data = NS(id="instance",lifecycle_state="RUNNING",freeform_tags={})
+        cfg = {"tenancy":"tenancy","region":"test-region"}
+        end=(datetime.now(timezone.utc)+timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with patch.object(h.oci.identity,"IdentityClient",return_value=identity), patch.object(h.oci.core,"ComputeClient",return_value=compute), patch.object(h.oci.core,"VirtualNetworkClient",return_value=network), patch.object(h.oci.core,"BlockstorageClient",return_value=block), patch.object(h,"inventory",return_value=(list(arms),storage)), patch.object(h,"all_rows",side_effect=lambda f,*a,**kw:f(*a,**kw).data), patch.dict(os.environ,{"OCI_SUBNET_ID":"subnet","OCI_HUNTER_DEADLINE":end}):
+            if storage+50>200 and not arms:
+                with self.assertRaises(ValueError):
+                    h.run(cfg,mode,"ssh-ed25519 test","fingerprint")
+            else:
+                h.run(cfg,mode,"ssh-ed25519 test","fingerprint")
+        return compute
+
+    def test_audit_no_mutation(self):
+        c=self.exercise("audit")
+        c.launch_instance.assert_not_called()
+        c.update_instance.assert_not_called()
+
+    def test_existing_arm_no_duplicate(self):
+        c=self.exercise("hunt",[NS(shape=h.SHAPE,freeform_tags={},lifecycle_state="RUNNING")])
+        c.launch_instance.assert_not_called()
+        c.update_instance.assert_not_called()
+
+    def test_storage_guard(self):
+        self.exercise("hunt",storage=151).launch_instance.assert_not_called()
+
+    def test_one_launch_and_exact_shape(self):
+        c=self.exercise("hunt")
+        c.launch_instance.assert_called_once()
+        d=c.launch_instance.call_args.args[0]
+        self.assertEqual(d.shape,h.SHAPE)
+        self.assertEqual(d.shape_config.ocpus,2)
+        self.assertEqual(d.shape_config.memory_in_gbs,12)
+        self.assertEqual(d.source_details.boot_volume_size_in_gbs,50)
+        self.assertEqual(d.source_details.boot_volume_vpus_per_gb,10)
+        self.assertTrue(d.create_vnic_details.assign_public_ip)
+
+
+if __name__=="__main__":
+    unittest.main()

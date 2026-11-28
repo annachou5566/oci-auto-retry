@@ -6,6 +6,7 @@ import subprocess
 import uuid
 import time
 import traceback
+from datetime import datetime, timezone, timedelta
 import urllib.request
 import urllib.parse
 import oci
@@ -15,6 +16,19 @@ BOOT_GB = 50
 TAG = "oci-hunter"
 VERSION = "arm-v2"
 NOTIFIED = "oci-hunter-notified"
+MAX_WINDOW = timedelta(days=7)
+ATTEMPT_SECONDS = 7200
+
+
+def hunt_deadline(value, now=None):
+    now = now or datetime.now(timezone.utc)
+    if not value or not value.endswith("Z"):
+        raise ValueError("Hunt requires an explicit UTC deadline ending in Z.")
+    end = datetime.fromisoformat(value[:-1] + "+00:00")
+    if end > now + MAX_WINDOW:
+        raise ValueError("Deployment window must be at most seven days.")
+    return end
+
 
 
 def all_rows(method, *args, **kwargs):
@@ -125,10 +139,11 @@ def notify_ready(compute, network, inst):
 
 def run(cfg, mode, key, fingerprint):
     tenancy = cfg["tenancy"]
-    identity = oci.identity.IdentityClient(cfg)
-    compute = oci.core.ComputeClient(cfg)
-    network = oci.core.VirtualNetworkClient(cfg)
-    storage = oci.core.BlockstorageClient(cfg)
+    options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 30))
+    identity = oci.identity.IdentityClient(cfg, **options)
+    compute = oci.core.ComputeClient(cfg, **options)
+    network = oci.core.VirtualNetworkClient(cfg, **options)
+    storage = oci.core.BlockstorageClient(cfg, **options)
     print('OCI_READ: list_region_subscriptions', flush=True)
     homes = [r.region_name for r in identity.list_region_subscriptions(tenancy_id=tenancy).data if r.is_home_region]
     if homes != [cfg["region"]]:
@@ -139,24 +154,27 @@ def run(cfg, mode, key, fingerprint):
     arms = [i for i in instances if i.shape == SHAPE]
     micros = sum(i.shape == "VM.Standard.E2.1.Micro" for i in instances)
     print(f"Inventory: A1={len(arms)}, Micro={micros}, home-region boot+block={volume_gb} GB; AD count={len(ads)}.")
-    if mode == "audit":
-        print("AUDIT_ONLY: no OCI mutation.")
-        return
     if arms:
         print("TARGET_EXISTS: no additional ARM launch. Existing machines untouched.")
-        for inst in arms:
-            notify_ready(compute, network, inst)
+        if mode == "hunt":
+            for inst in arms:
+                notify_ready(compute, network, inst)
+        else:
+            print("AUDIT_ONLY: no OCI mutation.")
         return
     if volume_gb + BOOT_GB > 200:
         raise ValueError("Storage guard: a 50 GB boot volume would exceed the 200 GB allowance.")
     subnet_id = os.environ["OCI_SUBNET_ID"]
+    print("OCI_READ: get_subnet", flush=True)
     subnet = network.get_subnet(subnet_id).data
-    if subnet.prohibit_public_ip_on_vnic:
+    if subnet.lifecycle_state != "AVAILABLE" or subnet.prohibit_public_ip_on_vnic:
         raise ValueError("Configured subnet does not permit a public IP.")
     compatible = [a for a in ads if not subnet.availability_domain or a == subnet.availability_domain]
-    ad = chosen_ad(compatible, os.getenv("OCI_AVAILABILITY_DOMAIN", ""), os.getenv("GITHUB_RUN_NUMBER", "1"))
+    slot = int(time.time()) // ATTEMPT_SECONDS
+    ad = chosen_ad(compatible, os.getenv("OCI_AVAILABILITY_DOMAIN", ""), slot + 1)
     images = all_rows(compute.list_images, tenancy, operating_system="Canonical Ubuntu", shape=SHAPE,
-                      sort_by="TIMECREATED", sort_order="DESC")
+                      sort_by="TIMECREATED", sort_order="DESC", lifecycle_state="AVAILABLE")
+    images = [i for i in images if i.compartment_id is None]
     candidates = [i for i in images if (i.display_name or "").startswith("Canonical-Ubuntu-24.04")
                   and "Minimal" in (i.display_name or "") and "aarch64" in (i.display_name or "").lower()]
     if not candidates:
@@ -164,6 +182,11 @@ def run(cfg, mode, key, fingerprint):
                       and "aarch64" in (i.display_name or "").lower()]
     if not candidates:
         raise ValueError("No compatible official Ubuntu 24.04 ARM image found; no fallback to an unverified image.")
+    shapes = all_rows(compute.list_shapes, tenancy, availability_domain=ad, image_id=candidates[0].id)
+    if not any(x.shape == SHAPE for x in shapes):
+        raise ValueError("A1 shape not compatible with the selected image and availability domain.")
+    if not key or not fingerprint:
+        raise ValueError("SSH public key required for launch preflight.")
     details = oci.core.models.LaunchInstanceDetails(
         availability_domain=ad, compartment_id=tenancy, shape=SHAPE,
         display_name="main-server-auto",
@@ -173,8 +196,15 @@ def run(cfg, mode, key, fingerprint):
         create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subnet_id, assign_public_ip=True),
         metadata={"ssh_authorized_keys": key},
         freeform_tags={TAG: VERSION, "oci-hunter-ssh-fingerprint": fingerprint})
-    # Stable for a GitHub run, including manual re-runs. No hidden SDK launch retries.
-    token = str(uuid.uuid5(uuid.NAMESPACE_URL, "oci-hunter:" + tenancy + ":" + os.getenv("GITHUB_RUN_ID", "local") + ":" + ad))
+    print("PREFLIGHT_OK: public subnet, platform Ubuntu ARM image, A1 shape, SSH and launch model; projected storage:", volume_gb + BOOT_GB, "GB.")
+    if mode == "audit":
+        print("AUDIT_ONLY: no OCI mutation.")
+        return
+    if datetime.now(timezone.utc) >= hunt_deadline(os.getenv("OCI_HUNTER_DEADLINE", "")):
+        print("DEPLOYMENT_WINDOW_CLOSED: no launch.")
+        return
+    # The same two-hour window uses the same idempotency token. No hidden launch retries.
+    token = str(uuid.uuid5(uuid.NAMESPACE_URL, "oci-hunter:" + tenancy + ":" + str(slot) + ":" + ad))
     print("Attempt: one A1 launch, 2 OCPU / 12 GB, boot 50 GB, automatic fault domain.")
     try:
         inst = compute.launch_instance(details, opc_retry_token=token,
@@ -183,6 +213,7 @@ def run(cfg, mode, key, fingerprint):
         status = launch_error(error)
         print(f"{status}: HTTP {error.status}, OCI code {error.code}.")
         if status in ("RATE_LIMIT", "NO_CAPACITY"):
+            print("NO_IMMEDIATE_RETRY: next scheduled attempt at least two hours apart.")
             return
         raise
     print("LAUNCH_ACCEPTED: not yet proof of RUNNING.")
@@ -203,6 +234,12 @@ def main():
     mode = os.getenv("OCI_HUNTER_MODE", "audit")
     if mode not in ("audit", "hunt"):
         raise ValueError("Invalid mode.")
+    if mode == "hunt":
+        if os.getenv("GITHUB_REF") != "refs/heads/main" or os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch":
+            raise ValueError("Live deployment requires explicit dispatch on main.")
+        if datetime.now(timezone.utc) >= hunt_deadline(os.getenv("OCI_HUNTER_DEADLINE", "")):
+            print("DEPLOYMENT_WINDOW_CLOSED: no API request.")
+            return
     value = os.getenv("OCI_HUNTER_SSH_PUBLIC_KEY", "")
     if mode == "hunt" and not value.strip():
         print("NOT_ARMED: add OCI_HUNTER_SSH_PUBLIC_KEY only after keeping its matching private key.")
