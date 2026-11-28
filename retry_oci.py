@@ -1,209 +1,224 @@
-"""
-retry_oci.py
-────────────────────────────────────────────────────────────────
-Thử tạo các Oracle Always Free compute target theo thứ tự ưu tiên.
-Thiết kế để chạy định kỳ qua GitHub Actions.
-
-- Mỗi target có target_count rõ ràng.
-- Instance cùng shape ở mọi trạng thái chưa TERMINATED đều được tính là đang chiếm quota.
-- Nếu đã đủ target_count → bỏ qua target đó.
-- Nếu còn thiếu → mỗi workflow run chỉ thử launch 1 instance cho target đó.
-- Lỗi "Out of capacity" là điều bình thường và không làm workflow đỏ.
-- Lỗi auth/config khác được đánh dấu để workflow báo lỗi.
-"""
-
+"""OCI Hunter: conservative ARM-only provisioning. No deletion or resizing."""
 import os
 import sys
+import tempfile
+import subprocess
+import uuid
 import time
 import urllib.request
 import urllib.parse
 import oci
 
-
-def notify_telegram(text):
-    """Gửi thông báo Telegram — chỉ gọi khi THÀNH CÔNG. Lỗi ở đây không làm crash script."""
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        print("⚠️  Chưa cấu hình Telegram secrets, bỏ qua bước thông báo.")
-        return
-    try:
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode()
-        req = urllib.request.Request(url, data=data)
-        urllib.request.urlopen(req, timeout=10)
-        print("📩 Đã gửi thông báo Telegram.")
-    except Exception as e:
-        print(f"⚠️  Gửi Telegram thất bại (không ảnh hưởng kết quả chính): {e}")
+SHAPE = "VM.Standard.A1.Flex"
+BOOT_GB = 50
+TAG = "oci-hunter"
+VERSION = "arm-v2"
+NOTIFIED = "oci-hunter-notified"
 
 
-CONFIGS = [
-    {
-        "shape": "VM.Standard.A1.Flex",
-        "ocpus": 2,
-        "memory_gb": 12,
-        "os_version_must_contain": "aarch64",
-        "display_name": "main-server-auto",
-        "target_count": 1,
-    },
-    {
-        "shape": "VM.Standard.E2.1.Micro",
-        "ocpus": None,
-        "memory_gb": None,
-        "os_version_must_contain": None,
-        "display_name": "micro-server-auto",
-        "target_count": 2,
-    },
-]
+def all_rows(method, *args, **kwargs):
+    return oci.pagination.list_call_get_all_results(method, *args, **kwargs).data
 
 
-def build_config():
-    key_path = "/tmp/oci_api_key.pem"
-    with open(key_path, "w") as f:
+def public_key(value):
+    parts = value.strip().split()
+    if len(value.strip().splitlines()) != 1 or len(parts) < 2 or parts[0] not in ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256"):
+        raise ValueError("Supply one OpenSSH PUBLIC key, never a private key.")
+    key = " ".join(parts[:2])
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "key.pub")
+        with open(path, "w") as f:
+            f.write(key + "\n")
+        result = subprocess.run(["ssh-keygen", "-lf", path, "-E", "sha256"], capture_output=True, text=True, timeout=10)
+    if result.returncode:
+        raise ValueError("Invalid SSH public key.")
+    return key, result.stdout.split()[1]
+
+
+def config(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
         f.write(os.environ["OCI_PRIVATE_KEY"])
-    os.chmod(key_path, 0o600)
-
-    return {
-        "user": os.environ["OCI_USER_OCID"],
-        "fingerprint": os.environ["OCI_FINGERPRINT"],
-        "tenancy": os.environ["OCI_TENANCY_OCID"],
-        "region": os.environ["OCI_REGION"],
-        "key_file": key_path,
-    }
+    return dict(user=os.environ["OCI_USER_OCID"], fingerprint=os.environ["OCI_FINGERPRINT"],
+                tenancy=os.environ["OCI_TENANCY_OCID"], region=os.environ["OCI_REGION"], key_file=path)
 
 
-def existing_instances_for_shape(compute_client, compartment_id, shape):
-    instances = compute_client.list_instances(compartment_id=compartment_id).data
-    active = [
-        inst
-        for inst in instances
-        if inst.shape == shape and inst.lifecycle_state != "TERMINATED"
-    ]
-    active.sort(key=lambda inst: ((inst.display_name or ""), inst.id))
-    return active
-
-
-def next_display_name(base_name, existing):
-    existing_names = {inst.display_name for inst in existing if inst.display_name}
-    if base_name not in existing_names:
-        return base_name
-
-    suffix = 2
-    while f"{base_name}-{suffix}" in existing_names:
-        suffix += 1
-    return f"{base_name}-{suffix}"
-
-
-def find_image_id(compute_client, compartment_id, shape, must_contain):
-    images = compute_client.list_images(
-        compartment_id=compartment_id,
-        operating_system="Canonical Ubuntu",
-        shape=shape,
-    ).data
-    for img in images:
-        version = img.operating_system_version or ""
-        if must_contain:
-            if "24.04 Minimal" in version and must_contain in version:
-                return img.id
-        else:
-            if "24.04 Minimal" in version and "aarch64" not in version:
-                return img.id
-    if images:
-        print(f"⚠️  [{shape}] Không thấy đúng bản 24.04 Minimal mong muốn, dùng tạm: {images[0].display_name}")
-        return images[0].id
-    raise RuntimeError(f"Không tìm thấy Image nào tương thích với shape {shape}")
-
-
-def try_launch(compute_client, compartment_id, cfg):
-    shape = cfg["shape"]
-    target_count = cfg["target_count"]
-    existing = existing_instances_for_shape(compute_client, compartment_id, shape)
-
-    if len(existing) >= target_count:
-        summary = ", ".join(
-            f"{inst.display_name} ({inst.lifecycle_state})" for inst in existing
-        )
-        print(
-            f"✅ [{shape}] Đã đủ {len(existing)}/{target_count} instance"
-            f"{': ' + summary if summary else ''} — bỏ qua."
-        )
-        return
-
-    display_name = next_display_name(cfg["display_name"], existing)
-    print(
-        f"🔎 [{shape}] Hiện có {len(existing)}/{target_count}; "
-        f"thử tạo thêm 1 instance: {display_name}"
-    )
-
-    image_id = find_image_id(
-        compute_client,
-        compartment_id,
-        shape,
-        cfg["os_version_must_contain"],
-    )
-
-    kwargs = dict(
-        availability_domain=os.environ["OCI_AVAILABILITY_DOMAIN"],
-        compartment_id=compartment_id,
-        shape=shape,
-        display_name=display_name,
-        source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=image_id),
-        create_vnic_details=oci.core.models.CreateVnicDetails(
-            subnet_id=os.environ["OCI_SUBNET_ID"],
-            assign_public_ip=True,
-        ),
-        metadata={"ssh_authorized_keys": os.environ["OCI_SSH_PUBLIC_KEY"]},
-    )
-
-    if cfg["ocpus"] is not None:
-        kwargs["shape_config"] = oci.core.models.LaunchInstanceShapeConfigDetails(
-            ocpus=cfg["ocpus"],
-            memory_in_gbs=cfg["memory_gb"],
-        )
-
-    launch_details = oci.core.models.LaunchInstanceDetails(**kwargs)
-
+def telegram(message):
+    token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        print("Telegram not configured.")
+        return False
     try:
-        result = compute_client.launch_instance(launch_details)
-        print(f"🎉 [{shape}] THÀNH CÔNG! Instance đã được tạo:")
-        print(f"   Name: {result.data.display_name}")
-        print(f"   State: {result.data.lifecycle_state}")
-        print(f"   OCID: {result.data.id}")
-        print("👉 Vào Oracle Console → Compute → Instances để kiểm tra, đợi 1-2 phút để chuyển sang Running.")
-        notify_telegram(
-            f"🎉 Đã tạo thành công Oracle instance!\n"
-            f"Shape: {shape}\n"
-            f"Name: {result.data.display_name}\n"
-            f"State: {result.data.lifecycle_state}\n"
-            f"Vào Oracle Console để kiểm tra nhé."
-        )
-    except oci.exceptions.ServiceError as e:
-        msg = str(e.message or "")
-        if "Out of host capacity" in msg or "Out of capacity" in msg:
-            print(f"⏳ [{shape}] Hết chỗ trống thật sự (Out of capacity) — bình thường, thử lại sau.")
-        elif "Too many requests" in msg or e.status == 429:
-            print(f"🚦 [{shape}] Bị Oracle giới hạn tần suất (rate-limit) — KHÔNG rõ có chỗ trống hay không, thử lại sau.")
-        else:
-            print(f"❌ [{shape}] Lỗi thật cần bạn kiểm tra lại config/secrets: {msg}")
-            global HAD_REAL_ERROR
-            HAD_REAL_ERROR = True
+        req = urllib.request.Request("https://api.telegram.org/bot" + token + "/sendMessage",
+            data=urllib.parse.urlencode({"chat_id": chat, "text": message}).encode())
+        with urllib.request.urlopen(req, timeout=10) as response:
+            import json
+            return bool(json.load(response).get("ok"))
+    except Exception:
+        print("Telegram delivery failed; will retry on a later run.")
+        return False
 
 
-HAD_REAL_ERROR = False
+def active(resource):
+    return resource.lifecycle_state not in ("TERMINATED", "DELETED")
+
+
+def inventory(identity, compute, storage, tenancy, ads):
+    compartments = [tenancy] + [c.id for c in all_rows(identity.list_compartments,
+        tenancy, compartment_id_in_subtree=True, access_level="ANY")
+        if c.lifecycle_state != "DELETED"]
+    instances, volumes = {}, {}
+    for compartment in set(compartments):
+        for inst in all_rows(compute.list_instances, compartment):
+            if active(inst):
+                instances[inst.id] = inst
+        for vol in all_rows(storage.list_volumes, compartment):
+            if active(vol):
+                volumes[vol.id] = vol
+        for ad in ads:
+            for vol in all_rows(storage.list_boot_volumes, ad, compartment):
+                if active(vol):
+                    volumes[vol.id] = vol
+    size = sum(int(v.size_in_gbs) for v in volumes.values())
+    return list(instances.values()), size
+
+
+def chosen_ad(ads, preferred, run_number):
+    if not ads:
+        raise ValueError("No compatible availability domain for the configured subnet.")
+    ordered = sorted(ads, key=lambda a: (a != preferred, a))
+    return ordered[(max(1, int(run_number)) - 1) % len(ordered)]
+
+
+def launch_error(error):
+    if error.status == 429:
+        return "RATE_LIMIT"
+    if error.status in (400, 409, 500, 503) and "out of" in (error.message or "").lower() and "capacity" in (error.message or "").lower():
+        return "NO_CAPACITY"
+    return "UNKNOWN_OR_CONFIG"
+
+
+def notify_ready(compute, network, inst):
+    tags = dict(inst.freeform_tags or {})
+    if tags.get(TAG) != VERSION or tags.get(NOTIFIED) == "yes":
+        return
+    if inst.lifecycle_state != "RUNNING":
+        print("Hunter instance is not RUNNING yet.")
+        return
+    attachments = all_rows(compute.list_vnic_attachments, inst.compartment_id, instance_id=inst.id)
+    for attachment in attachments:
+        if attachment.lifecycle_state != "ATTACHED" or not attachment.vnic_id:
+            continue
+        vnic = network.get_vnic(attachment.vnic_id).data
+        if not vnic.is_primary or not vnic.public_ip:
+            continue
+        fp = tags.get("oci-hunter-ssh-fingerprint", "unknown")
+        if telegram(f"Oracle OCI Hunter: RUNNING\n{inst.display_name}\n{SHAPE} 2 OCPU / 12 GB\nPublic IP: {vnic.public_ip}\nSSH: ssh -i ~/.ssh/oci_hunter_ed25519 ubuntu@{vnic.public_ip}\nKey fingerprint: {fp}\nVerify the SSH host key in OCI before connecting."):
+            tags[NOTIFIED] = "yes"
+            compute.update_instance(inst.id, oci.core.models.UpdateInstanceDetails(freeform_tags=tags))
+            print("RUNNING notification sent.")
+        return
+    print("Public IP not ready; will check next run.")
+
+
+def run(cfg, mode, key, fingerprint):
+    tenancy = cfg["tenancy"]
+    identity = oci.identity.IdentityClient(cfg)
+    compute = oci.core.ComputeClient(cfg)
+    network = oci.core.VirtualNetworkClient(cfg)
+    storage = oci.core.BlockstorageClient(cfg)
+    homes = [r.region_name for r in all_rows(identity.list_region_subscriptions, tenancy) if r.is_home_region]
+    if homes != [cfg["region"]]:
+        raise ValueError("Configured region is not the verified home region.")
+    ads = [a.name for a in all_rows(identity.list_availability_domains, tenancy)]
+    instances, volume_gb = inventory(identity, compute, storage, tenancy, ads)
+    arms = [i for i in instances if i.shape == SHAPE]
+    micros = sum(i.shape == "VM.Standard.E2.1.Micro" for i in instances)
+    print(f"Inventory: A1={len(arms)}, Micro={micros}, home-region boot+block={volume_gb} GB; AD count={len(ads)}.")
+    if mode == "audit":
+        print("AUDIT_ONLY: no OCI mutation.")
+        return
+    if arms:
+        print("TARGET_EXISTS: no additional ARM launch. Existing machines untouched.")
+        for inst in arms:
+            notify_ready(compute, network, inst)
+        return
+    if volume_gb + BOOT_GB > 200:
+        raise ValueError("Storage guard: a 50 GB boot volume would exceed the 200 GB allowance.")
+    subnet_id = os.environ["OCI_SUBNET_ID"]
+    subnet = network.get_subnet(subnet_id).data
+    if subnet.prohibit_public_ip_on_vnic:
+        raise ValueError("Configured subnet does not permit a public IP.")
+    compatible = [a for a in ads if not subnet.availability_domain or a == subnet.availability_domain]
+    ad = chosen_ad(compatible, os.getenv("OCI_AVAILABILITY_DOMAIN", ""), os.getenv("GITHUB_RUN_NUMBER", "1"))
+    images = all_rows(compute.list_images, tenancy, operating_system="Canonical Ubuntu", shape=SHAPE,
+                      sort_by="TIMECREATED", sort_order="DESC")
+    candidates = [i for i in images if (i.display_name or "").startswith("Canonical-Ubuntu-24.04")
+                  and "Minimal" in (i.display_name or "") and "aarch64" in (i.display_name or "").lower()]
+    if not candidates:
+        candidates = [i for i in images if (i.display_name or "").startswith("Canonical-Ubuntu-24.04")
+                      and "aarch64" in (i.display_name or "").lower()]
+    if not candidates:
+        raise ValueError("No compatible official Ubuntu 24.04 ARM image found; no fallback to an unverified image.")
+    details = oci.core.models.LaunchInstanceDetails(
+        availability_domain=ad, compartment_id=tenancy, shape=SHAPE,
+        display_name="main-server-auto",
+        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=2, memory_in_gbs=12),
+        source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=candidates[0].id,
+            boot_volume_size_in_gbs=BOOT_GB, boot_volume_vpus_per_gb=10),
+        create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subnet_id, assign_public_ip=True),
+        metadata={"ssh_authorized_keys": key},
+        freeform_tags={TAG: VERSION, "oci-hunter-ssh-fingerprint": fingerprint})
+    # Stable for a GitHub run, including manual re-runs. No hidden SDK launch retries.
+    token = str(uuid.uuid5(uuid.NAMESPACE_URL, "oci-hunter:" + tenancy + ":" + os.getenv("GITHUB_RUN_ID", "local") + ":" + ad))
+    print("Attempt: one A1 launch, 2 OCPU / 12 GB, boot 50 GB, automatic fault domain.")
+    try:
+        inst = compute.launch_instance(details, opc_retry_token=token,
+            retry_strategy=oci.retry.NoneRetryStrategy()).data
+    except oci.exceptions.ServiceError as error:
+        status = launch_error(error)
+        print(f"{status}: HTTP {error.status}, OCI code {error.code}.")
+        if status in ("RATE_LIMIT", "NO_CAPACITY"):
+            return
+        raise
+    print("LAUNCH_ACCEPTED: not yet proof of RUNNING.")
+    # Short bounded wait; next scheduled run can recover a pending notification.
+    for _ in range(6):
+        inst = compute.get_instance(inst.id).data
+        if inst.lifecycle_state == "RUNNING":
+            notify_ready(compute, network, inst)
+            return
+        if inst.lifecycle_state in ("TERMINATING", "TERMINATED"):
+            print("Instance did not become RUNNING.")
+            return
+        time.sleep(10)
+    print("Provisioning still pending; later run will recheck without launching a duplicate.")
 
 
 def main():
-    config = build_config()
-    compute_client = oci.core.ComputeClient(config)
-    compartment_id = config["tenancy"]
-
-    for i, cfg in enumerate(CONFIGS):
-        if i > 0:
-            time.sleep(5)
-        try_launch(compute_client, compartment_id, cfg)
-
-    sys.exit(1 if HAD_REAL_ERROR else 0)
+    mode = os.getenv("OCI_HUNTER_MODE", "audit")
+    if mode not in ("audit", "hunt"):
+        raise ValueError("Invalid mode.")
+    value = os.getenv("OCI_HUNTER_SSH_PUBLIC_KEY", "")
+    if mode == "hunt" and not value.strip():
+        print("NOT_ARMED: add OCI_HUNTER_SSH_PUBLIC_KEY only after keeping its matching private key.")
+        return
+    key, fingerprint = public_key(value) if value.strip() else (None, None)
+    if fingerprint:
+        print("SSH public-key fingerprint:", fingerprint)
+    with tempfile.TemporaryDirectory() as directory:
+        run(config(os.path.join(directory, "oci-api.pem")), mode, key, fingerprint)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except oci.exceptions.ServiceError as e:
+        print(f"OCI_ERROR: HTTP {e.status}, OCI code {e.code}. No automatic destructive recovery.")
+        sys.exit(1)
+    except (ValueError, KeyError) as e:
+        print("CONFIG_GUARD:", str(e))
+        sys.exit(1)
+    except Exception as e:
+        print("UNEXPECTED_ERROR:", type(e).__name__)
+        sys.exit(1)
