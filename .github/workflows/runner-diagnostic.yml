@@ -1,0 +1,25 @@
+name: Runner Diagnostic
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: ['.github/workflows/runner-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify runner
+        run: |
+          echo "RUNNER_OK"
+          uname -m
+          python3 --version
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile Python source without execution
+        run: |
+          python3 -m py_compile retry_oci.py
+          echo "PYTHON_SYNTAX_OK"
