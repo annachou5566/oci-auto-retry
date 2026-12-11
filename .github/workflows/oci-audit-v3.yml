@@ -1,14 +1,16 @@
 name: OCI Hunter V3 — Deployment
 on:
+  schedule:
+    - cron: '17,47 * * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Audit or bounded ARM deployment'
+        description: 'Read-only audit or one guarded ARM attempt'
         type: choice
         options: [audit, hunt]
         default: audit
       deadline:
-        description: 'UTC deployment deadline ending in Z (max 7 days)'
+        description: 'Optional legacy UTC cutoff (leave empty for a one-shot attempt)'
         type: string
         required: false
         default: ''
@@ -27,6 +29,8 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    outputs:
+      outcome: ${{ steps.hunter.outputs.outcome }}
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
@@ -51,8 +55,9 @@ jobs:
           test "$fp" = 'SHA256:o1PT593yLQH9TpkEEaoDV3RQvDJ/V9fYRNB0yQbp0p0' || { echo 'SSH_FINGERPRINT_MISMATCH'; exit 1; }
           echo "SSH_FINGERPRINT_OK: $fp"
       - name: OCI Hunter — guarded deployment or audit
+        id: hunter
         env:
-          OCI_HUNTER_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'audit' }}
+          OCI_HUNTER_MODE: ${{ github.event_name == 'schedule' && 'hunt' || (github.event_name == 'workflow_dispatch' && inputs.mode || 'audit') }}
           OCI_HUNTER_DEADLINE: ${{ inputs.deadline || '' }}
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
@@ -65,3 +70,24 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python retry_oci.py
+
+  stop:
+    needs: deploy
+    if: >-
+      ${{ always() && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt')) &&
+          (needs.deploy.outputs.outcome == 'READY' || needs.deploy.outputs.outcome == 'EXISTING_ARM' || needs.deploy.outputs.outcome == 'REVIEW_REQUIRED') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Disable this workflow after success or required review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OUTCOME: ${{ needs.deploy.outputs.outcome }}
+        run: |
+          set -eu
+          gh api --method PUT "repos/$GH_REPO/actions/workflows/oci-audit-v3.yml/disable"
+          echo "Workflow disabled: $OUTCOME" >> "$GITHUB_STEP_SUMMARY"

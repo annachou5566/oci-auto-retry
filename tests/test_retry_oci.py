@@ -25,6 +25,26 @@ class Guards(unittest.TestCase):
                 h.main()
             run.assert_not_called()
 
+    def test_schedule_without_deadline_is_armed(self):
+        env = {"OCI_HUNTER_MODE":"hunt","GITHUB_REF":"refs/heads/main",
+               "GITHUB_EVENT_NAME":"schedule","OCI_HUNTER_DEADLINE":"",
+               "OCI_HUNTER_SSH_PUBLIC_KEY":"ssh-ed25519 test"}
+        with patch.dict(os.environ, env), patch.object(h,"public_key",return_value=("key","fp")), patch.object(h,"config",return_value={}), patch.object(h,"run",return_value="NO_CAPACITY") as run:
+            self.assertEqual(h.main(),"NO_CAPACITY")
+            run.assert_called_once_with({}, "hunt", "key", "fp")
+
+    def test_explicit_one_shot_without_deadline(self):
+        env = {"OCI_HUNTER_MODE":"hunt","GITHUB_REF":"refs/heads/main",
+               "GITHUB_EVENT_NAME":"workflow_dispatch","OCI_HUNTER_DEADLINE":"",
+               "OCI_HUNTER_SSH_PUBLIC_KEY":"ssh-ed25519 test"}
+        with patch.dict(os.environ, env), patch.object(h,"public_key",return_value=("key","fp")), patch.object(h,"config",return_value={}), patch.object(h,"run",return_value="NO_CAPACITY") as run:
+            self.assertEqual(h.main(),"NO_CAPACITY")
+            run.assert_called_once()
+
+    def test_tokens_are_fresh_per_run_stable_on_rerun(self):
+        self.assertEqual(h.launch_token("t","AD","1"), h.launch_token("t","AD","1"))
+        self.assertNotEqual(h.launch_token("t","AD","1"), h.launch_token("t","AD","2"))
+
     def test_capacity_and_rate_limit(self):
         self.assertEqual(h.launch_error(NS(status=429, message="Too many requests")), "RATE_LIMIT")
         self.assertEqual(h.launch_error(NS(status=500, message="Out of host capacity")), "NO_CAPACITY")
@@ -61,6 +81,20 @@ class Guards(unittest.TestCase):
 
     def test_storage_guard(self):
         self.exercise("hunt",storage=151).launch_instance.assert_not_called()
+
+    def test_owned_ready_without_telegram(self):
+        inst = NS(id="i", compartment_id="c", lifecycle_state="RUNNING",
+                  freeform_tags={h.TAG:h.VERSION})
+        compute, network = MagicMock(), MagicMock()
+        attach = NS(lifecycle_state="ATTACHED",vnic_id="v")
+        network.get_vnic.return_value.data = NS(is_primary=True,public_ip="192.0.2.1")
+        with patch.object(h,"all_rows",return_value=[attach]), patch.dict(os.environ,{"TELEGRAM_BOT_TOKEN":"","TELEGRAM_CHAT_ID":""}):
+            self.assertEqual(h.notify_ready(compute,network,inst),"READY")
+        compute.update_instance.assert_not_called()
+
+    def test_owned_pending_does_not_report_ready(self):
+        inst = NS(lifecycle_state="PROVISIONING",freeform_tags={h.TAG:h.VERSION})
+        self.assertEqual(h.notify_ready(MagicMock(),MagicMock(),inst),"PENDING")
 
     def test_one_launch_and_exact_shape(self):
         c=self.exercise("hunt")

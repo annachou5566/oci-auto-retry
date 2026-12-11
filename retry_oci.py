@@ -17,7 +17,24 @@ TAG = "oci-hunter"
 VERSION = "arm-v2"
 NOTIFIED = "oci-hunter-notified"
 MAX_WINDOW = timedelta(days=7)
-ATTEMPT_SECONDS = 7200
+ATTEMPT_SECONDS = 1800
+
+
+def publish_outcome(value):
+    """Write only a non-sensitive, fixed outcome to GitHub Actions."""
+    print("HUNTER_OUTCOME:", value, flush=True)
+    if os.getenv("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"outcome={value}\n")
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(f"### OCI Hunter result: `{value}`\n")
+    return value
+
+
+def launch_token(tenancy, ad, run_id):
+    # Stable on reruns of the same logical attempt, fresh on a new run.
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "oci-hunter:" + tenancy + ":" + run_id + ":" + ad))
 
 
 def hunt_deadline(value, now=None):
@@ -116,11 +133,13 @@ def launch_error(error):
 
 def notify_ready(compute, network, inst):
     tags = dict(inst.freeform_tags or {})
-    if tags.get(TAG) != VERSION or tags.get(NOTIFIED) == "yes":
-        return
+    if tags.get(TAG) != VERSION:
+        return "EXISTING_ARM"
     if inst.lifecycle_state != "RUNNING":
         print("Hunter instance is not RUNNING yet.")
-        return
+        return "PENDING"
+    if tags.get(NOTIFIED) == "yes":
+        return "READY"
     attachments = all_rows(compute.list_vnic_attachments, inst.compartment_id, instance_id=inst.id)
     for attachment in attachments:
         if attachment.lifecycle_state != "ATTACHED" or not attachment.vnic_id:
@@ -129,12 +148,17 @@ def notify_ready(compute, network, inst):
         if not vnic.is_primary or not vnic.public_ip:
             continue
         fp = tags.get("oci-hunter-ssh-fingerprint", "unknown")
+        if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
+            print("RUNNING with public IP; Telegram not configured. See OCI Console.")
+            return "READY"
         if telegram(f"Oracle OCI Hunter: RUNNING\n{inst.display_name}\n{SHAPE} 2 OCPU / 12 GB\nPublic IP: {vnic.public_ip}\nSSH: ssh -i ~/.ssh/oci_hunter_ed25519 ubuntu@{vnic.public_ip}\nKey fingerprint: {fp}\nVerify the SSH host key in OCI before connecting."):
             tags[NOTIFIED] = "yes"
             compute.update_instance(inst.id, oci.core.models.UpdateInstanceDetails(freeform_tags=tags))
             print("RUNNING notification sent.")
-        return
+            return "READY"
+        return "PENDING_NOTIFICATION"
     print("Public IP not ready; will check next run.")
+    return "PENDING"
 
 
 def run(cfg, mode, key, fingerprint):
@@ -157,11 +181,13 @@ def run(cfg, mode, key, fingerprint):
     if arms:
         print("TARGET_EXISTS: no additional ARM launch. Existing machines untouched.")
         if mode == "hunt":
-            for inst in arms:
-                notify_ready(compute, network, inst)
-        else:
-            print("AUDIT_ONLY: no OCI mutation.")
-        return
+            owned = [inst for inst in arms if (inst.freeform_tags or {}).get(TAG) == VERSION]
+            if not owned:
+                return "EXISTING_ARM"
+            results = [notify_ready(compute, network, inst) for inst in owned]
+            return "READY" if "READY" in results else results[0]
+        print("AUDIT_ONLY: no OCI mutation.")
+        return "AUDIT_ONLY"
     if volume_gb + BOOT_GB > 200:
         raise ValueError("Storage guard: a 50 GB boot volume would exceed the 200 GB allowance.")
     subnet_id = os.environ["OCI_SUBNET_ID"]
@@ -170,8 +196,9 @@ def run(cfg, mode, key, fingerprint):
     if subnet.lifecycle_state != "AVAILABLE" or subnet.prohibit_public_ip_on_vnic:
         raise ValueError("Configured subnet does not permit a public IP.")
     compatible = [a for a in ads if not subnet.availability_domain or a == subnet.availability_domain]
-    slot = int(time.time()) // ATTEMPT_SECONDS
-    ad = chosen_ad(compatible, os.getenv("OCI_AVAILABILITY_DOMAIN", ""), slot + 1)
+    run_id = os.getenv("GITHUB_RUN_ID") or str(uuid.uuid4())
+    run_number = os.getenv("GITHUB_RUN_NUMBER", "1")
+    ad = chosen_ad(compatible, os.getenv("OCI_AVAILABILITY_DOMAIN", ""), run_number)
     images = all_rows(compute.list_images, tenancy, operating_system="Canonical Ubuntu", shape=SHAPE,
                       sort_by="TIMECREATED", sort_order="DESC", lifecycle_state="AVAILABLE")
     images = [i for i in images if i.compartment_id is None]
@@ -199,12 +226,12 @@ def run(cfg, mode, key, fingerprint):
     print("PREFLIGHT_OK: public subnet, platform Ubuntu ARM image, A1 shape, SSH and launch model; projected storage:", volume_gb + BOOT_GB, "GB.")
     if mode == "audit":
         print("AUDIT_ONLY: no OCI mutation.")
-        return
-    if datetime.now(timezone.utc) >= hunt_deadline(os.getenv("OCI_HUNTER_DEADLINE", "")):
+        return "AUDIT_ONLY"
+    deadline = os.getenv("OCI_HUNTER_DEADLINE", "")
+    if deadline and datetime.now(timezone.utc) >= hunt_deadline(deadline):
         print("DEPLOYMENT_WINDOW_CLOSED: no launch.")
-        return
-    # The same two-hour window uses the same idempotency token. No hidden launch retries.
-    token = str(uuid.uuid5(uuid.NAMESPACE_URL, "oci-hunter:" + tenancy + ":" + str(slot) + ":" + ad))
+        return "WINDOW_CLOSED"
+    token = launch_token(tenancy, ad, run_id)
     print("Attempt: one A1 launch, 2 OCPU / 12 GB, boot 50 GB, automatic fault domain.")
     try:
         inst = compute.launch_instance(details, opc_retry_token=token,
@@ -212,22 +239,38 @@ def run(cfg, mode, key, fingerprint):
     except oci.exceptions.ServiceError as error:
         status = launch_error(error)
         print(f"{status}: HTTP {error.status}, OCI code {error.code}.")
-        if status in ("RATE_LIMIT", "NO_CAPACITY"):
-            print("NO_IMMEDIATE_RETRY: next scheduled attempt at least two hours apart.")
-            return
+        if status == "NO_CAPACITY":
+            print("NO_IMMEDIATE_RETRY: wait for the next scheduled attempt.")
+            return status
+        if status == "RATE_LIMIT":
+            # A long or nonnumeric Retry-After cannot safely fit our fixed cadence.
+            headers = getattr(error, "headers", {}) or {}
+            retry_after = next((v for k, v in headers.items() if k.lower() == "retry-after"), "")
+            if retry_after and (not str(retry_after).isdigit() or int(retry_after) >= ATTEMPT_SECONDS):
+                print("RATE_LIMIT_REVIEW: server requires a longer or unspecified wait.")
+                publish_outcome("REVIEW_REQUIRED")
+                raise
+            print("NO_IMMEDIATE_RETRY: wait for the next scheduled attempt.")
+            return status
+        publish_outcome("REVIEW_REQUIRED")
+        raise
+    except Exception:
+        # A timeout/transport failure can mean OCI accepted the request.
+        # Stop unattended launches until the owner verifies inventory.
+        publish_outcome("REVIEW_REQUIRED")
         raise
     print("LAUNCH_ACCEPTED: not yet proof of RUNNING.")
     # Short bounded wait; next scheduled run can recover a pending notification.
     for _ in range(6):
         inst = compute.get_instance(inst.id).data
         if inst.lifecycle_state == "RUNNING":
-            notify_ready(compute, network, inst)
-            return
+            return notify_ready(compute, network, inst)
         if inst.lifecycle_state in ("TERMINATING", "TERMINATED"):
-            print("Instance did not become RUNNING.")
-            return
+            print("Instance did not become RUNNING; inspect OCI before another launch.")
+            return "REVIEW_REQUIRED"
         time.sleep(10)
     print("Provisioning still pending; later run will recheck without launching a duplicate.")
+    return "PENDING"
 
 
 def main():
@@ -235,25 +278,29 @@ def main():
     if mode not in ("audit", "hunt"):
         raise ValueError("Invalid mode.")
     if mode == "hunt":
-        if os.getenv("GITHUB_REF") != "refs/heads/main" or os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch":
-            raise ValueError("Live deployment requires explicit dispatch on main.")
-        if datetime.now(timezone.utc) >= hunt_deadline(os.getenv("OCI_HUNTER_DEADLINE", "")):
+        event = os.getenv("GITHUB_EVENT_NAME")
+        if os.getenv("GITHUB_REF") != "refs/heads/main" or event not in ("schedule", "workflow_dispatch"):
+            raise ValueError("Live deployment requires schedule or explicit dispatch on main.")
+        deadline = os.getenv("OCI_HUNTER_DEADLINE", "")
+        # Native schedule has no expiry. Preserve the legacy dispatch deadline
+        # so stale external cron requests cannot silently start new launches.
+        if deadline and datetime.now(timezone.utc) >= hunt_deadline(deadline):
             print("DEPLOYMENT_WINDOW_CLOSED: no API request.")
-            return
+            return "WINDOW_CLOSED"
     value = os.getenv("OCI_HUNTER_SSH_PUBLIC_KEY", "")
     if mode == "hunt" and not value.strip():
         print("NOT_ARMED: add OCI_HUNTER_SSH_PUBLIC_KEY only after keeping its matching private key.")
-        return
+        return "NOT_ARMED"
     key, fingerprint = public_key(value) if value.strip() else (None, None)
     if fingerprint:
         print("SSH public-key fingerprint:", fingerprint)
     with tempfile.TemporaryDirectory() as directory:
-        run(config(os.path.join(directory, "oci-api.pem")), mode, key, fingerprint)
+        return run(config(os.path.join(directory, "oci-api.pem")), mode, key, fingerprint)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        publish_outcome(main())
     except oci.exceptions.ServiceError as e:
         print(f"OCI_ERROR: HTTP {e.status}, OCI code {e.code}. No automatic destructive recovery.")
         sys.exit(1)
