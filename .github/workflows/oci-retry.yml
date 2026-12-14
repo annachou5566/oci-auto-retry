@@ -1,6 +1,9 @@
 name: OCI Hunter — ARM Free Tier
 on:
   workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: ['.github/workflows/oci-retry.yml']
 permissions:
   contents: read
 # Read-only audit: no concurrency lock needed; live provisioning stays disabled.
