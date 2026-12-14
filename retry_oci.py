@@ -12,9 +12,14 @@ import urllib.parse
 import oci
 
 SHAPE = "VM.Standard.A1.Flex"
-BOOT_GB = 50
+OCPUS = 4
+RAM_GB = 24
+BOOT_GB = 106
+TARGET_COMPARTMENT = "free-vps"
+TARGET_REGION = "ap-singapore-1"
+APPROVED_SSH_FINGERPRINT = "SHA256:xqREus1VQqzMFntKj+2qKQgmyEmTI12CM6GOqulKZKU"
 TAG = "oci-hunter"
-VERSION = "arm-v2"
+VERSION = "arm-payg-v3"
 NOTIFIED = "oci-hunter-notified"
 MAX_WINDOW = timedelta(days=7)
 ATTEMPT_SECONDS = 1800
@@ -116,6 +121,14 @@ def inventory(identity, compute, storage, tenancy, ads):
     return list(instances.values()), size
 
 
+def target_compartment(identity, tenancy):
+    rows = all_rows(identity.list_compartments, tenancy, compartment_id_in_subtree=False, access_level="ANY", lifecycle_state="ACTIVE")
+    matches = [c.id for c in rows if c.name == TARGET_COMPARTMENT and c.compartment_id == tenancy and c.lifecycle_state == "ACTIVE"]
+    if len(matches) != 1:
+        raise ValueError("Exactly one active free-vps compartment directly under root is required.")
+    return matches[0]
+
+
 def chosen_ad(ads, preferred, run_number):
     if not ads:
         raise ValueError("No compatible availability domain for the configured subnet.")
@@ -151,7 +164,7 @@ def notify_ready(compute, network, inst):
         if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
             print("RUNNING with public IP; Telegram not configured. See OCI Console.")
             return "READY"
-        if telegram(f"Oracle OCI Hunter: RUNNING\n{inst.display_name}\n{SHAPE} 2 OCPU / 12 GB\nPublic IP: {vnic.public_ip}\nSSH: ssh -i ~/.ssh/oci_hunter_ed25519 ubuntu@{vnic.public_ip}\nKey fingerprint: {fp}\nVerify the SSH host key in OCI before connecting."):
+        if telegram(f"Oracle OCI Hunter: RUNNING\n{inst.display_name}\n{SHAPE} {OCPUS} OCPU / {RAM_GB} GB / {BOOT_GB} GB boot\nPublic IP: {vnic.public_ip}\nSSH: ssh -i ~/.ssh/ssh-key-2026-12-14.key ubuntu@{vnic.public_ip}\nKey fingerprint: {fp}\nVerify the SSH host key in OCI before connecting."):
             tags[NOTIFIED] = "yes"
             compute.update_instance(inst.id, oci.core.models.UpdateInstanceDetails(freeform_tags=tags))
             print("RUNNING notification sent.")
@@ -170,7 +183,7 @@ def run(cfg, mode, key, fingerprint):
     storage = oci.core.BlockstorageClient(cfg, **options)
     print('OCI_READ: list_region_subscriptions', flush=True)
     homes = [r.region_name for r in identity.list_region_subscriptions(tenancy_id=tenancy).data if r.is_home_region]
-    if homes != [cfg["region"]]:
+    if cfg["region"] != TARGET_REGION or homes != [cfg["region"]]:
         raise ValueError("Configured region is not the verified home region.")
     print('OCI_READ: list_availability_domains', flush=True)
     ads = [a.name for a in identity.list_availability_domains(compartment_id=tenancy).data]
@@ -188,8 +201,11 @@ def run(cfg, mode, key, fingerprint):
             return "READY" if "READY" in results else results[0]
         print("AUDIT_ONLY: no OCI mutation.")
         return "AUDIT_ONLY"
+    if micros > 2 or any(i.shape != "VM.Standard.E2.1.Micro" for i in instances):
+        raise ValueError("Inventory guard: unexpected compute instance; review billing before any launch.")
     if volume_gb + BOOT_GB > 200:
-        raise ValueError("Storage guard: a 50 GB boot volume would exceed the 200 GB allowance.")
+        raise ValueError(f"Storage guard: a {BOOT_GB} GB boot volume would exceed the 200 GB allowance.")
+    compartment = target_compartment(identity, tenancy)
     subnet_id = os.environ["OCI_SUBNET_ID"]
     print("OCI_READ: get_subnet", flush=True)
     subnet = network.get_subnet(subnet_id).data
@@ -212,12 +228,12 @@ def run(cfg, mode, key, fingerprint):
     shapes = all_rows(compute.list_shapes, tenancy, availability_domain=ad, image_id=candidates[0].id)
     if not any(x.shape == SHAPE for x in shapes):
         raise ValueError("A1 shape not compatible with the selected image and availability domain.")
-    if not key or not fingerprint:
-        raise ValueError("SSH public key required for launch preflight.")
+    if not key or fingerprint != APPROVED_SSH_FINGERPRINT:
+        raise ValueError("Approved SSH public key required for launch preflight.")
     details = oci.core.models.LaunchInstanceDetails(
-        availability_domain=ad, compartment_id=tenancy, shape=SHAPE,
-        display_name="main-server-auto",
-        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=2, memory_in_gbs=12),
+        availability_domain=ad, compartment_id=compartment, shape=SHAPE,
+        display_name="arm-server-max",
+        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=OCPUS, memory_in_gbs=RAM_GB),
         source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=candidates[0].id,
             boot_volume_size_in_gbs=BOOT_GB, boot_volume_vpus_per_gb=10),
         create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subnet_id, assign_public_ip=True),
@@ -232,7 +248,7 @@ def run(cfg, mode, key, fingerprint):
         print("DEPLOYMENT_WINDOW_CLOSED: no launch.")
         return "WINDOW_CLOSED"
     token = launch_token(tenancy, ad, run_id)
-    print("Attempt: one A1 launch, 2 OCPU / 12 GB, boot 50 GB, automatic fault domain.")
+    print(f"Attempt: one A1 launch, {OCPUS} OCPU / {RAM_GB} GB, boot {BOOT_GB} GB, automatic fault domain.")
     try:
         inst = compute.launch_instance(details, opc_retry_token=token,
             retry_strategy=oci.retry.NoneRetryStrategy()).data

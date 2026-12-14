@@ -27,7 +27,7 @@ jobs:
           trap 'rm -f "$keyfile"' EXIT
           printf '%s\n' "$HUNTER_PUBLIC_KEY" > "$keyfile"
           fp=$(ssh-keygen -lf "$keyfile" -E sha256 | awk '{print $2}')
-          test "$fp" = 'SHA256:o1PT593yLQH9TpkEEaoDV3RQvDJ/V9fYRNB0yQbp0p0' || { echo 'SSH_FINGERPRINT_MISMATCH'; exit 1; }
+          test "$fp" = 'SHA256:xqREus1VQqzMFntKj+2qKQgmyEmTI12CM6GOqulKZKU' || { echo 'SSH_FINGERPRINT_MISMATCH'; exit 1; }
           echo "SSH_FINGERPRINT_OK: $fp"
       - name: OCI Hunter — read-only audit
         env:

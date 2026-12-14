@@ -52,22 +52,30 @@ class Guards(unittest.TestCase):
 
     def exercise(self, mode, arms=(), storage=94):
         identity, compute, network, block = (MagicMock() for _ in range(4))
-        identity.list_region_subscriptions.return_value.data = [NS(region_name="test-region",is_home_region=True)]
+        identity.list_region_subscriptions.return_value.data = [NS(region_name=h.TARGET_REGION,is_home_region=True)]
+        identity.list_compartments.return_value.data = [NS(id="free-vps-id",name=h.TARGET_COMPARTMENT,compartment_id="tenancy",lifecycle_state="ACTIVE")]
         identity.list_availability_domains.return_value.data = [NS(name="AD")]
         network.get_subnet.return_value.data = NS(lifecycle_state="AVAILABLE",prohibit_public_ip_on_vnic=False,availability_domain=None)
         compute.list_images.return_value.data = [NS(compartment_id=None,display_name="Canonical-Ubuntu-24.04-Minimal-aarch64-test",id="image")]
         compute.list_shapes.return_value.data = [NS(shape=h.SHAPE)]
         compute.launch_instance.return_value.data = NS(id="instance")
         compute.get_instance.return_value.data = NS(id="instance",lifecycle_state="RUNNING",freeform_tags={})
-        cfg = {"tenancy":"tenancy","region":"test-region"}
+        cfg = {"tenancy":"tenancy","region":h.TARGET_REGION}
         end=(datetime.now(timezone.utc)+timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         with patch.object(h.oci.identity,"IdentityClient",return_value=identity), patch.object(h.oci.core,"ComputeClient",return_value=compute), patch.object(h.oci.core,"VirtualNetworkClient",return_value=network), patch.object(h.oci.core,"BlockstorageClient",return_value=block), patch.object(h,"inventory",return_value=(list(arms),storage)), patch.object(h,"all_rows",side_effect=lambda f,*a,**kw:f(*a,**kw).data), patch.dict(os.environ,{"OCI_SUBNET_ID":"subnet","OCI_HUNTER_DEADLINE":end}):
-            if storage+50>200 and not arms:
+            if storage+h.BOOT_GB>200 and not arms:
                 with self.assertRaises(ValueError):
-                    h.run(cfg,mode,"ssh-ed25519 test","fingerprint")
+                    h.run(cfg,mode,"ssh-rsa test",h.APPROVED_SSH_FINGERPRINT)
             else:
-                h.run(cfg,mode,"ssh-ed25519 test","fingerprint")
+                h.run(cfg,mode,"ssh-rsa test",h.APPROVED_SSH_FINGERPRINT)
         return compute
+
+    def test_target_compartment_requires_exact_active_direct_child(self):
+        identity = MagicMock()
+        for rows in ([], [NS(id="bad",name=h.TARGET_COMPARTMENT,compartment_id="other",lifecycle_state="ACTIVE")], [NS(id="bad",name=h.TARGET_COMPARTMENT,compartment_id="tenancy",lifecycle_state="DELETED")]):
+            with patch.object(h,"all_rows",return_value=rows):
+                with self.assertRaises(ValueError):
+                    h.target_compartment(identity,"tenancy")
 
     def test_audit_no_mutation(self):
         c=self.exercise("audit")
@@ -80,7 +88,7 @@ class Guards(unittest.TestCase):
         c.update_instance.assert_not_called()
 
     def test_storage_guard(self):
-        self.exercise("hunt",storage=151).launch_instance.assert_not_called()
+        self.exercise("hunt",storage=95).launch_instance.assert_not_called()
 
     def test_owned_ready_without_telegram(self):
         inst = NS(id="i", compartment_id="c", lifecycle_state="RUNNING",
@@ -101,9 +109,10 @@ class Guards(unittest.TestCase):
         c.launch_instance.assert_called_once()
         d=c.launch_instance.call_args.args[0]
         self.assertEqual(d.shape,h.SHAPE)
-        self.assertEqual(d.shape_config.ocpus,2)
-        self.assertEqual(d.shape_config.memory_in_gbs,12)
-        self.assertEqual(d.source_details.boot_volume_size_in_gbs,50)
+        self.assertEqual(d.shape_config.ocpus,4)
+        self.assertEqual(d.shape_config.memory_in_gbs,24)
+        self.assertEqual(d.source_details.boot_volume_size_in_gbs,106)
+        self.assertEqual(d.compartment_id,"free-vps-id")
         self.assertEqual(d.source_details.boot_volume_vpus_per_gb,10)
         self.assertTrue(d.create_vnic_details.assign_public_ip)
 
