@@ -1,12 +1,11 @@
 name: OCI Hunter V3 — Deployment
 on:
-  # PAUSED until PAYG allowance, quota and new SSH secret are verified.
-  # schedule:
-  #   - cron: '17,47 * * * *'
+  schedule:
+    - cron: '17,47 * * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Read-only audit or one guarded ARM attempt'
+        description: 'Read-only audit; legacy hunt dispatches are ignored (schedule only)'
         type: choice
         options: [audit, hunt]
         default: audit
@@ -29,6 +28,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   validate:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'audit' }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -43,8 +43,8 @@ jobs:
       - run: python -m unittest discover -s tests -v
   deploy:
     needs: validate
-    # Temporary safety lock: also blocks legacy external dispatches.
-    if: ${{ false }}
+    # Only the native schedule may provision; legacy external hunt dispatches are skipped.
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'audit')) }}
     runs-on: ubuntu-latest
     outputs:
       outcome: ${{ steps.hunter.outputs.outcome }}
@@ -74,7 +74,7 @@ jobs:
       - name: OCI Hunter — guarded deployment or audit
         id: hunter
         env:
-          OCI_HUNTER_MODE: ${{ github.event_name == 'schedule' && 'hunt' || (github.event_name == 'workflow_dispatch' && inputs.mode || 'audit') }}
+          OCI_HUNTER_MODE: ${{ github.event_name == 'schedule' && 'hunt' || 'audit' }}
           OCI_HUNTER_DEADLINE: ${{ inputs.deadline || '' }}
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
@@ -89,11 +89,11 @@ jobs:
         run: python retry_oci.py
 
   stop:
-    needs: deploy
+    needs: [validate, deploy]
     if: >-
-      ${{ always() && github.ref == 'refs/heads/main' &&
-          (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt')) &&
-          (needs.deploy.outputs.outcome == 'READY' || needs.deploy.outputs.outcome == 'EXISTING_ARM' || needs.deploy.outputs.outcome == 'REVIEW_REQUIRED') }}
+      ${{ always() && github.ref == 'refs/heads/main' && github.event_name == 'schedule' &&
+          (needs.validate.result == 'failure' || needs.deploy.result == 'failure' ||
+          (needs.deploy.result == 'success' && !contains(fromJSON('["NO_CAPACITY","RATE_LIMIT","PENDING","PENDING_NOTIFICATION"]'), needs.deploy.outputs.outcome))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -103,7 +103,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          OUTCOME: ${{ needs.deploy.outputs.outcome }}
+          OUTCOME: ${{ needs.deploy.outputs.outcome || 'REVIEW_REQUIRED' }}
         run: |
           set -eu
           gh api --method PUT "repos/$GH_REPO/actions/workflows/oci-audit-v3.yml/disable"
