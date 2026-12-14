@@ -5,12 +5,12 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Read-only audit or the specifically approved external timer'
+        description: 'audit = read-only; hunt = one guarded launch attempt'
         type: choice
         options: [audit, hunt]
         default: audit
       deadline:
-        description: 'Legacy timer marker; only the approved owner dispatch can hunt'
+        description: 'Leave empty for manual hunt; existing timer marker also accepted'
         type: string
         required: false
         default: ''
@@ -29,7 +29,7 @@ concurrency:
 jobs:
   validate:
     if: >-
-      ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'audit') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && inputs.deadline == '2026-12-05T05:40:00Z' && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1') }}
+      ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'audit') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && (inputs.deadline == '' || inputs.deadline == '2026-12-05T05:40:00Z') && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1') }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -44,9 +44,9 @@ jobs:
       - run: python -m unittest discover -s tests -v
   deploy:
     needs: validate
-    # Owner-approved ongoing timer; reject other hunt dispatches and reruns.
+    # Owner-approved timer or fresh manual hunt with blank deadline; reject other hunt dispatches and reruns.
     if: >-
-      ${{ github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.mode == 'audit') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && inputs.deadline == '2026-12-05T05:40:00Z' && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1')) }}
+      ${{ github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.mode == 'audit') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && (inputs.deadline == '' || inputs.deadline == '2026-12-05T05:40:00Z') && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1')) }}
     runs-on: ubuntu-latest
     outputs:
       outcome: ${{ steps.hunter.outputs.outcome }}
@@ -77,7 +77,7 @@ jobs:
         id: hunter
         env:
           OCI_HUNTER_MODE: ${{ inputs.mode == 'hunt' && 'hunt' || 'audit' }}
-          # The matched legacy cutoff is only a timer identifier under renewed owner authorization.
+          # Manual hunts leave deadline blank; the exact matched legacy cutoff identifies the renewed timer.
           # Never forward arbitrary or expired dispatch deadlines to a live attempt.
           OCI_HUNTER_DEADLINE: ''
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
@@ -95,7 +95,7 @@ jobs:
   stop:
     needs: [validate, deploy]
     if: >-
-      ${{ always() && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && inputs.deadline == '2026-12-05T05:40:00Z' && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1') &&
+      ${{ always() && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && (inputs.deadline == '' || inputs.deadline == '2026-12-05T05:40:00Z') && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1') &&
           (needs.validate.result == 'failure' || needs.deploy.result == 'failure' ||
           (needs.deploy.result == 'success' && !contains(fromJSON('["NO_CAPACITY","RATE_LIMIT","PENDING","PENDING_NOTIFICATION"]'), needs.deploy.outputs.outcome))) }}
     runs-on: ubuntu-latest
