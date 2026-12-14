@@ -1,7 +1,8 @@
 name: OCI Hunter V3 — Deployment
 on:
-  schedule:
-    - cron: '17,47 * * * *'
+  # PAUSED during PAYG upgrade and billing verification.
+  # schedule:
+  #   - cron: '17,47 * * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -28,6 +29,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
+    # Temporary safety lock: also blocks legacy external dispatches.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     outputs:
       outcome: ${{ steps.hunter.outputs.outcome }}
