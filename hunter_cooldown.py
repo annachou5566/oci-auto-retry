@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 MIN_INTERVAL = 300
+MAX_ALIGNMENT_WAIT = 60
 MAX_STRIKES = 6
 MAX_TIMESTAMP = 253402300799
 STATE_BRANCH = "oci-hunter-state"
@@ -124,7 +125,15 @@ def main(command):
         return
     owner = os.environ["GITHUB_RUN_ID"] + ":" + os.environ["GITHUB_RUN_ATTEMPT"]
     if command == "begin":
-        new = claim(state, owner, time.time())
+        now = time.time()
+        new = claim(state, owner, now)
+        remaining = state["not_before"] - now
+        if new is None and state["strikes"] == 0 and 0 < remaining <= MAX_ALIGNMENT_WAIT:
+            print("COOLDOWN_ALIGN: waiting for", utc_text(state["not_before"]), flush=True)
+            time.sleep(remaining)
+            # Reload before acquiring the lease; never trust the pre-wait deadline.
+            state, sha, endpoint = load()
+            new = claim(state, owner, time.time())
         if new is None:
             print("COOLDOWN: no OCI requests before", utc_text(state["not_before"]))
             output("allowed", "false")

@@ -37,6 +37,44 @@ class Cooldown(unittest.TestCase):
         self.assertIsNone(c.claim(done, "3:1", 1299))
         self.assertIsNotNone(c.claim(done, "3:1", 1300))
 
+    def test_early_tick_waits_and_claims_fresh_state(self):
+        old = state(not_before=1300)
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": "2", "GITHUB_RUN_ATTEMPT": "1"}), \
+             patch.object(c, "load", side_effect=[(old, "old", "state"), (old, "fresh", "state")]) as load, \
+             patch.object(c.time, "time", side_effect=[1282, 1300]), \
+             patch.object(c.time, "sleep") as sleep, patch.object(c, "save") as save, \
+             patch.object(c, "output") as output:
+            c.main("begin")
+            sleep.assert_called_once_with(18)
+            self.assertEqual(load.call_count, 2)
+            save.assert_called_once_with(state(not_before=1600, lease="2:1"), "fresh", "state")
+            output.assert_any_call("allowed", "true")
+
+    def test_wait_does_not_override_refreshed_deadline(self):
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": "2", "GITHUB_RUN_ATTEMPT": "1"}), \
+             patch.object(c, "load", side_effect=[(state(not_before=1300), "old", "state"),
+                                                 (state(not_before=1900, strikes=1), "fresh", "state")]), \
+             patch.object(c.time, "time", side_effect=[1282, 1300]), \
+             patch.object(c.time, "sleep") as sleep, patch.object(c, "save") as save, \
+             patch.object(c, "output") as output:
+            c.main("begin")
+            sleep.assert_called_once_with(18)
+            save.assert_not_called()
+            output.assert_any_call("outcome", "COOLDOWN")
+
+    def test_skip_large_gap_or_active_rate_limit(self):
+        for deadline, strikes in ((1343, 0), (1300, 1)):
+            with self.subTest(deadline=deadline, strikes=strikes), \
+                 patch.dict(os.environ, {"GITHUB_RUN_ID": "2", "GITHUB_RUN_ATTEMPT": "1"}), \
+                 patch.object(c, "load", return_value=(state(not_before=deadline, strikes=strikes), "old", "state")), \
+                 patch.object(c.time, "time", return_value=1282), \
+                 patch.object(c.time, "sleep") as sleep, patch.object(c, "save") as save, \
+                 patch.object(c, "output") as output:
+                c.main("begin")
+                sleep.assert_not_called()
+                save.assert_not_called()
+                output.assert_any_call("outcome", "COOLDOWN")
+
     def test_persist_rate_limit_across_runs(self):
         claimed = c.claim(state(), "1:1", 1000)
         done = c.complete(claimed, "1:1", "RATE_LIMIT", "4600", "1")
