@@ -10,6 +10,7 @@ from datetime import datetime, timezone, timedelta
 import urllib.request
 import urllib.parse
 import oci
+from hunter_cooldown import rate_limit_deadline
 
 SHAPE = "VM.Standard.A1.Flex"
 OCPUS = 4
@@ -22,7 +23,6 @@ TAG = "oci-hunter"
 VERSION = "arm-payg-v3"
 NOTIFIED = "oci-hunter-notified"
 MAX_WINDOW = timedelta(days=7)
-ATTEMPT_SECONDS = 1800
 
 
 def publish_outcome(value):
@@ -55,7 +55,19 @@ def hunt_deadline(value, now=None):
 
 def all_rows(method, *args, **kwargs):
     print('OCI_READ:', method.__name__, flush=True)
-    return oci.pagination.list_call_get_all_results(method, *args, **kwargs).data
+    # The SDK pagination helper can retry internally. Propagate the first 429.
+    kwargs = dict(kwargs, retry_strategy=oci.retry.NoneRetryStrategy())
+    rows, seen = [], set()
+    while True:
+        response = method(*args, **kwargs)
+        rows.extend(response.data)
+        token = response.next_page
+        if not token:
+            return rows
+        if token in seen:
+            raise ValueError('Unexpected repeated OCI pagination token.')
+        seen.add(token)
+        kwargs['page'] = token
 
 
 def public_key(value):
@@ -259,15 +271,8 @@ def run(cfg, mode, key, fingerprint):
             print("NO_IMMEDIATE_RETRY: wait for the next scheduled attempt.")
             return status
         if status == "RATE_LIMIT":
-            # A long or nonnumeric Retry-After cannot safely fit our fixed cadence.
-            headers = getattr(error, "headers", {}) or {}
-            retry_after = next((v for k, v in headers.items() if k.lower() == "retry-after"), "")
-            if retry_after and (not str(retry_after).isdigit() or int(retry_after) >= ATTEMPT_SECONDS):
-                print("RATE_LIMIT_REVIEW: server requires a longer or unspecified wait.")
-                publish_outcome("REVIEW_REQUIRED")
-                raise
-            print("NO_IMMEDIATE_RETRY: wait for the next scheduled attempt.")
-            return status
+            # The common handler records cooldown for all OCI calls, not just launch.
+            raise
         publish_outcome("REVIEW_REQUIRED")
         raise
     except Exception:
@@ -310,8 +315,20 @@ def main():
     key, fingerprint = public_key(value) if value.strip() else (None, None)
     if fingerprint:
         print("SSH public-key fingerprint:", fingerprint)
-    with tempfile.TemporaryDirectory() as directory:
-        return run(config(os.path.join(directory, "oci-api.pem")), mode, key, fingerprint)
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            return run(config(os.path.join(directory, "oci-api.pem")), mode, key, fingerprint)
+    except oci.exceptions.ServiceError as error:
+        if error.status != 429:
+            raise
+        strikes = int(os.getenv("OCI_COOLDOWN_STRIKES", "0"))
+        until, count, source = rate_limit_deadline(getattr(error, "headers", None), strikes, time.time())
+        print("RATE_LIMIT: HTTP 429. No immediate retry.")
+        print("RETRY_NOT_BEFORE:", datetime.fromtimestamp(until, timezone.utc).isoformat(), "source:", source)
+        if os.getenv("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                f.write(f"retry_not_before={until}\nnext_strikes={count}\n")
+        return "RATE_LIMIT"
 
 
 if __name__ == "__main__":

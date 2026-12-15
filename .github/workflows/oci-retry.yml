@@ -1,14 +1,17 @@
 name: OCI Hunter — ARM Free Tier
 on:
   workflow_dispatch: {}
-  push:
-    branches: [main]
-    paths: ['.github/workflows/oci-retry.yml']
 permissions:
   contents: read
-# Read-only audit: no concurrency lock needed; live provisioning stays disabled.
+# Read-only OCI audit shares the same cooldown and serialization as the hunter.
+concurrency:
+  group: oci-v3-deployment
+  cancel-in-progress: false
 jobs:
   retry:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -32,8 +35,17 @@ jobs:
           fp=$(ssh-keygen -lf "$keyfile" -E sha256 | awk '{print $2}')
           test "$fp" = 'SHA256:xqREus1VQqzMFntKj+2qKQgmyEmTI12CM6GOqulKZKU' || { echo 'SSH_FINGERPRINT_MISMATCH'; exit 1; }
           echo "SSH_FINGERPRINT_OK: $fp"
-      - name: OCI Hunter — read-only audit
+      - name: Enforce shared OCI cooldown before any API request
+        id: gate
         env:
+          GH_TOKEN: ${{ github.token }}
+        run: python hunter_cooldown.py begin
+      - name: OCI Hunter — read-only audit
+        id: hunter
+        if: ${{ steps.gate.outputs.allowed == 'true' }}
+        env:
+          OCI_COOLDOWN_STRIKES: ${{ steps.gate.outputs.strikes }}
+          OCI_SDK_DEFAULT_RETRY_ENABLED: 'False'
           OCI_HUNTER_MODE: audit
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
@@ -46,3 +58,12 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python retry_oci.py
+      - name: Persist OCI cooldown and release attempt lease
+        if: ${{ always() && steps.gate.outputs.allowed == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUNTER_CONCLUSION: ${{ steps.hunter.conclusion }}
+          HUNTER_OUTCOME: ${{ steps.hunter.outputs.outcome }}
+          RETRY_NOT_BEFORE: ${{ steps.hunter.outputs.retry_not_before }}
+          NEXT_STRIKES: ${{ steps.hunter.outputs.next_strikes }}
+        run: python hunter_cooldown.py finish

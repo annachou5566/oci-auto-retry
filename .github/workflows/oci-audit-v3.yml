@@ -1,6 +1,6 @@
 name: OCI Hunter V3 — Deployment
 on:
-  # The owner's existing external 30-minute dispatch is the single live timer.
+  # The owner's existing external 5-minute dispatch is the single live timer.
   # Do not enable a second independent schedule.
   workflow_dispatch:
     inputs:
@@ -21,6 +21,8 @@ on:
       - 'retry_oci.py'
       - 'requirements.txt'
       - 'tests/test_retry_oci.py'
+      - 'hunter_cooldown.py'
+      - 'tests/test_cooldown.py'
 permissions:
   contents: read
 concurrency:
@@ -42,14 +44,20 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m py_compile retry_oci.py
       - run: python -m unittest discover -s tests -v
+      - name: Verify persistent cooldown state is readable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python hunter_cooldown.py check
   deploy:
     needs: validate
     # Owner-approved timer or fresh manual hunt with blank deadline; reject other hunt dispatches and reruns.
     if: >-
       ${{ github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.mode == 'audit') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && (inputs.deadline == '' || inputs.deadline == '2026-12-05T05:40:00Z') && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1')) }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
-      outcome: ${{ steps.hunter.outputs.outcome }}
+      outcome: ${{ steps.hunter.outputs.outcome || steps.gate.outputs.outcome }}
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
@@ -73,9 +81,17 @@ jobs:
           fp=$(ssh-keygen -lf "$keyfile" -E sha256 | awk '{print $2}')
           test "$fp" = 'SHA256:xqREus1VQqzMFntKj+2qKQgmyEmTI12CM6GOqulKZKU' || { echo 'SSH_FINGERPRINT_MISMATCH'; exit 1; }
           echo "SSH_FINGERPRINT_OK: $fp"
+      - name: Enforce shared OCI cooldown before any API request
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python hunter_cooldown.py begin
       - name: OCI Hunter — guarded deployment or audit
         id: hunter
+        if: ${{ steps.gate.outputs.allowed == 'true' }}
         env:
+          OCI_COOLDOWN_STRIKES: ${{ steps.gate.outputs.strikes }}
+          OCI_SDK_DEFAULT_RETRY_ENABLED: 'False'
           OCI_HUNTER_MODE: ${{ inputs.mode == 'hunt' && 'hunt' || 'audit' }}
           # Manual hunts leave deadline blank; the exact matched legacy cutoff identifies the renewed timer.
           # Never forward arbitrary or expired dispatch deadlines to a live attempt.
@@ -91,13 +107,22 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python retry_oci.py
+      - name: Persist OCI cooldown and release attempt lease
+        if: ${{ always() && steps.gate.outputs.allowed == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUNTER_CONCLUSION: ${{ steps.hunter.conclusion }}
+          HUNTER_OUTCOME: ${{ steps.hunter.outputs.outcome }}
+          RETRY_NOT_BEFORE: ${{ steps.hunter.outputs.retry_not_before }}
+          NEXT_STRIKES: ${{ steps.hunter.outputs.next_strikes }}
+        run: python hunter_cooldown.py finish
 
   stop:
     needs: [validate, deploy]
     if: >-
       ${{ always() && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && (inputs.deadline == '' || inputs.deadline == '2026-12-05T05:40:00Z') && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1') &&
           (needs.validate.result == 'failure' || needs.deploy.result == 'failure' ||
-          (needs.deploy.result == 'success' && !contains(fromJSON('["NO_CAPACITY","RATE_LIMIT","PENDING","PENDING_NOTIFICATION"]'), needs.deploy.outputs.outcome))) }}
+          (needs.deploy.result == 'success' && !contains(fromJSON('["NO_CAPACITY","RATE_LIMIT","COOLDOWN","PENDING","PENDING_NOTIFICATION"]'), needs.deploy.outputs.outcome))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
