@@ -1,4 +1,5 @@
 """OCI Hunter: conservative ARM-only provisioning. No deletion or resizing."""
+import base64
 import os
 import sys
 import tempfile
@@ -10,7 +11,7 @@ from datetime import datetime, timezone, timedelta
 import urllib.request
 import urllib.parse
 import oci
-from hunter_cooldown import rate_limit_deadline
+from hunter_cooldown import rate_limit_deadline, gh, STATE_BRANCH
 
 SHAPE = "VM.Standard.A1.Flex"
 OCPUS = 4
@@ -22,6 +23,7 @@ APPROVED_SSH_FINGERPRINT = "SHA256:xqREus1VQqzMFntKj+2qKQgmyEmTI12CM6GOqulKZKU"
 TAG = "oci-hunter"
 VERSION = "arm-payg-v3"
 NOTIFIED = "oci-hunter-notified"
+REQUEST_NOTICE_MARKER = "capacity-request-notice-v1.txt"
 MAX_WINDOW = timedelta(days=7)
 
 
@@ -148,12 +150,69 @@ def chosen_ad(ads, preferred, run_number):
     return ordered[(max(1, int(run_number)) - 1) % len(ordered)]
 
 
+def chosen_fault_domain(run_number):
+    # Alternate the explicit FD across scheduled dispatch numbers, never add retries.
+    return "FAULT-DOMAIN-2" if int(run_number) % 2 else "FAULT-DOMAIN-3"
+
+
 def launch_error(error):
     if error.status == 429:
         return "RATE_LIMIT"
     if error.status in (400, 409, 500, 503) and "out of" in (error.message or "").lower() and "capacity" in (error.message or "").lower():
         return "NO_CAPACITY"
     return "UNKNOWN_OR_CONFIG"
+
+
+def launch_request_id(error):
+    """Return only a printable OCI correlation ID, never raw headers or secrets."""
+    value = getattr(error, "request_id", None)
+    allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._:/"
+    if isinstance(value, str) and 0 < len(value) <= 512 and all(c in allowed for c in value):
+        return value
+    return None
+
+
+def notify_capacity_request_once(error, fault_domain):
+    """Send one private support receipt; claim before delivery to avoid duplicate sends."""
+    request_id = launch_request_id(error)
+    if not request_id:
+        print("PRIVATE_REQUEST_ID_UNAVAILABLE")
+        return
+    repo = os.getenv("GITHUB_REPOSITORY")
+    if not (repo and os.getenv("GH_TOKEN") and os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID")):
+        print("PRIVATE_REQUEST_NOTICE_NOT_CONFIGURED")
+        return
+    contents = f"repos/{repo}/contents"
+    try:
+        entries = gh("GET", f"{contents}?ref={STATE_BRANCH}")
+        if not isinstance(entries, list):
+            raise ValueError("Invalid state branch listing.")
+        if any(entry.get("name") == REQUEST_NOTICE_MARKER for entry in entries):
+            return
+        # Public marker contains only a fixed non-sensitive claim, never the actual ID.
+        # New-file PUT (no blob SHA) is atomic; an existing marker cannot be overwritten.
+        gh("PUT", f"{contents}/{REQUEST_NOTICE_MARKER}", {
+            "branch": STATE_BRANCH,
+            "message": "Claim one-time private capacity notice",
+            "content": base64.b64encode(b"claimed\n").decode("ascii"),
+        })
+    except Exception:
+        print("PRIVATE_REQUEST_NOTICE_CLAIM_UNAVAILABLE")
+        return
+    stamp = datetime.now(timezone.utc).isoformat()
+    message = (
+        f"OCI A1: request ID for Oracle Support\n"
+        f"LaunchInstance | {TARGET_REGION} | {fault_domain}\n"
+        f"{OCPUS} OCPU / {RAM_GB} GB | HTTP {error.status} {error.code} | NO_CAPACITY\n"
+        f"UTC: {stamp}\n"
+        f"opc-request-id: {request_id}"
+    )
+    try:
+        delivered = telegram(message)
+    except Exception:
+        delivered = False
+    # In an ambiguous delivery failure retain the claim instead of risking spam.
+    print("PRIVATE_REQUEST_NOTICE_SENT" if delivered else "PRIVATE_REQUEST_NOTICE_FAILED")
 
 
 def notify_ready(compute, network, inst):
@@ -227,6 +286,7 @@ def run(cfg, mode, key, fingerprint):
     run_id = os.getenv("GITHUB_RUN_ID") or str(uuid.uuid4())
     run_number = os.getenv("GITHUB_RUN_NUMBER", "1")
     ad = chosen_ad(compatible, os.getenv("OCI_AVAILABILITY_DOMAIN", ""), run_number)
+    fault_domain = chosen_fault_domain(run_number)
     images = all_rows(compute.list_images, tenancy, operating_system="Canonical Ubuntu", shape=SHAPE,
                       sort_by="TIMECREATED", sort_order="DESC", lifecycle_state="AVAILABLE")
     images = [i for i in images if i.compartment_id is None]
@@ -243,7 +303,7 @@ def run(cfg, mode, key, fingerprint):
     if not key or fingerprint != APPROVED_SSH_FINGERPRINT:
         raise ValueError("Approved SSH public key required for launch preflight.")
     details = oci.core.models.LaunchInstanceDetails(
-        availability_domain=ad, compartment_id=compartment, shape=SHAPE,
+        availability_domain=ad, fault_domain=fault_domain, compartment_id=compartment, shape=SHAPE,
         display_name="arm-server-max",
         shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=OCPUS, memory_in_gbs=RAM_GB),
         source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=candidates[0].id,
@@ -260,7 +320,7 @@ def run(cfg, mode, key, fingerprint):
         print("DEPLOYMENT_WINDOW_CLOSED: no launch.")
         return "WINDOW_CLOSED"
     token = launch_token(tenancy, ad, run_id)
-    print(f"Attempt: one A1 launch, {OCPUS} OCPU / {RAM_GB} GB, boot {BOOT_GB} GB, automatic fault domain.")
+    print(f"Attempt: one A1 launch, {OCPUS} OCPU / {RAM_GB} GB, boot {BOOT_GB} GB, {fault_domain}.")
     try:
         inst = compute.launch_instance(details, opc_retry_token=token,
             retry_strategy=oci.retry.NoneRetryStrategy()).data
@@ -268,6 +328,7 @@ def run(cfg, mode, key, fingerprint):
         status = launch_error(error)
         print(f"{status}: HTTP {error.status}, OCI code {error.code}.")
         if status == "NO_CAPACITY":
+            notify_capacity_request_once(error, fault_domain)
             print("NO_IMMEDIATE_RETRY: wait for the next scheduled attempt.")
             return status
         if status == "RATE_LIMIT":

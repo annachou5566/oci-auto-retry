@@ -91,6 +91,8 @@ jobs:
         if: ${{ steps.gate.outputs.allowed == 'true' }}
         env:
           OCI_COOLDOWN_STRIKES: ${{ steps.gate.outputs.strikes }}
+          # Existing contents-write job token claims only the non-sensitive notice marker.
+          GH_TOKEN: ${{ github.token }}
           OCI_SDK_DEFAULT_RETRY_ENABLED: 'False'
           OCI_HUNTER_MODE: ${{ inputs.mode == 'hunt' && 'hunt' || 'audit' }}
           # Manual hunts leave deadline blank; the exact matched legacy cutoff identifies the renewed timer.

@@ -1,5 +1,7 @@
 import os
+import io
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace as NS
 from unittest.mock import patch, MagicMock
@@ -50,7 +52,54 @@ class Guards(unittest.TestCase):
         self.assertEqual(h.launch_error(NS(status=500, message="Out of host capacity")), "NO_CAPACITY")
         self.assertEqual(h.launch_error(NS(status=401, message="Invalid key")), "UNKNOWN_OR_CONFIG")
 
-    def exercise(self, mode, arms=(), storage=94):
+    def test_oci_request_id_from_real_sdk_error(self):
+        e=h.oci.exceptions.ServiceError(500, "InternalError", {"opc-request-id":"abc123/def456/GHI789"}, "Out of host capacity")
+        self.assertEqual(h.launch_request_id(e), "abc123/def456/GHI789")
+        self.assertEqual(h.launch_error(e), "NO_CAPACITY")
+
+    def test_request_id_missing_or_unsafe(self):
+        for value in (None, "", "bad\n::warning::fake", "a"*513, 123):
+            self.assertIsNone(h.launch_request_id(NS(request_id=value)))
+        self.assertIsNone(h.launch_request_id(NS()))
+
+    def test_fault_domain_selection(self):
+        self.assertEqual(h.chosen_fault_domain("1"), "FAULT-DOMAIN-2")
+        self.assertEqual(h.chosen_fault_domain("2"), "FAULT-DOMAIN-3")
+        self.assertEqual(h.chosen_fault_domain("3"), "FAULT-DOMAIN-2")
+
+    def test_private_request_id_once(self):
+        e=h.oci.exceptions.ServiceError(500, "InternalError", {"opc-request-id":"test-abc/def"}, "Out of host capacity")
+        env={"GITHUB_REPOSITORY":"owner/repo","GH_TOKEN":"test","TELEGRAM_BOT_TOKEN":"test","TELEGRAM_CHAT_ID":"test"}
+        output=io.StringIO()
+        with patch.dict(os.environ,env), patch.object(h,"gh",side_effect=[[],{},[{"name":h.REQUEST_NOTICE_MARKER}]]) as gh, patch.object(h,"telegram",return_value=True) as tg, redirect_stdout(output):
+            h.notify_capacity_request_once(e,"FAULT-DOMAIN-2")
+            h.notify_capacity_request_once(e,"FAULT-DOMAIN-3")
+        self.assertEqual(gh.call_count,3)
+        self.assertEqual(gh.call_args_list[1].args[0],"PUT")
+        self.assertNotIn("test-abc/def",str(gh.call_args_list))
+        self.assertNotIn("test-abc/def",output.getvalue())
+        tg.assert_called_once()
+        self.assertIn("test-abc/def",tg.call_args.args[0])
+        self.assertIn("FAULT-DOMAIN-2",tg.call_args.args[0])
+
+    def test_private_notice_missing_id_or_claim_failure(self):
+        env={"GITHUB_REPOSITORY":"owner/repo","GH_TOKEN":"test","TELEGRAM_BOT_TOKEN":"test","TELEGRAM_CHAT_ID":"test"}
+        with patch.dict(os.environ,env), patch.object(h,"gh",side_effect=ValueError("private failure")) as gh, patch.object(h,"telegram") as tg:
+            h.notify_capacity_request_once(NS(request_id=None),"FAULT-DOMAIN-2")
+            gh.assert_not_called()
+            h.notify_capacity_request_once(NS(request_id="test-id",status=500,code="InternalError"),"FAULT-DOMAIN-2")
+            tg.assert_not_called()
+
+    def test_private_notice_delivery_failure_still_at_most_once(self):
+        env={"GITHUB_REPOSITORY":"owner/repo","GH_TOKEN":"test","TELEGRAM_BOT_TOKEN":"test","TELEGRAM_CHAT_ID":"test"}
+        e=NS(request_id="private-id",status=500,code="InternalError")
+        with patch.dict(os.environ,env), patch.object(h,"gh",side_effect=[[],{},[{"name":h.REQUEST_NOTICE_MARKER}]]),patch.object(h,"telegram",return_value=False) as tg,redirect_stdout(io.StringIO()) as out:
+            h.notify_capacity_request_once(e,"FAULT-DOMAIN-2")
+            h.notify_capacity_request_once(e,"FAULT-DOMAIN-3")
+        tg.assert_called_once()
+        self.assertNotIn("private-id",out.getvalue())
+
+    def exercise(self, mode, arms=(), storage=94, run_number="1", launch_failure=None):
         identity, compute, network, block = (MagicMock() for _ in range(4))
         identity.list_region_subscriptions.return_value.data = [NS(region_name=h.TARGET_REGION,is_home_region=True)]
         identity.list_compartments.return_value.data = [NS(id="free-vps-id",name=h.TARGET_COMPARTMENT,compartment_id="tenancy",lifecycle_state="ACTIVE")]
@@ -59,10 +108,11 @@ class Guards(unittest.TestCase):
         compute.list_images.return_value.data = [NS(compartment_id=None,display_name="Canonical-Ubuntu-24.04-Minimal-aarch64-test",id="image")]
         compute.list_shapes.return_value.data = [NS(shape=h.SHAPE)]
         compute.launch_instance.return_value.data = NS(id="instance")
+        compute.launch_instance.side_effect = launch_failure
         compute.get_instance.return_value.data = NS(id="instance",lifecycle_state="RUNNING",freeform_tags={})
         cfg = {"tenancy":"tenancy","region":h.TARGET_REGION}
         end=(datetime.now(timezone.utc)+timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with patch.object(h.oci.identity,"IdentityClient",return_value=identity), patch.object(h.oci.core,"ComputeClient",return_value=compute), patch.object(h.oci.core,"VirtualNetworkClient",return_value=network), patch.object(h.oci.core,"BlockstorageClient",return_value=block), patch.object(h,"inventory",return_value=(list(arms),storage)), patch.object(h,"all_rows",side_effect=lambda f,*a,**kw:f(*a,**kw).data), patch.dict(os.environ,{"OCI_SUBNET_ID":"subnet","OCI_HUNTER_DEADLINE":end}):
+        with patch.object(h.oci.identity,"IdentityClient",return_value=identity), patch.object(h.oci.core,"ComputeClient",return_value=compute), patch.object(h.oci.core,"VirtualNetworkClient",return_value=network), patch.object(h.oci.core,"BlockstorageClient",return_value=block), patch.object(h,"inventory",return_value=(list(arms),storage)), patch.object(h,"all_rows",side_effect=lambda f,*a,**kw:f(*a,**kw).data), patch.dict(os.environ,{"OCI_SUBNET_ID":"subnet","OCI_HUNTER_DEADLINE":end,"GITHUB_RUN_NUMBER":run_number}):
             if storage+h.BOOT_GB>200 and not arms:
                 with self.assertRaises(ValueError):
                     h.run(cfg,mode,"ssh-rsa test",h.APPROVED_SSH_FINGERPRINT)
@@ -115,6 +165,20 @@ class Guards(unittest.TestCase):
         self.assertEqual(d.compartment_id,"free-vps-id")
         self.assertEqual(d.source_details.boot_volume_vpus_per_gb,10)
         self.assertTrue(d.create_vnic_details.assign_public_ip)
+        self.assertEqual(d.fault_domain,"FAULT-DOMAIN-2")
+        c=self.exercise("hunt",run_number="2")
+        c.launch_instance.assert_called_once()
+        self.assertEqual(c.launch_instance.call_args.args[0].fault_domain,"FAULT-DOMAIN-3")
+        self.assertEqual(c.launch_instance.call_args.args[0].shape_config.ocpus,4)
+        self.assertEqual(c.launch_instance.call_args.args[0].shape_config.memory_in_gbs,24)
+
+    def test_no_capacity_emits_private_notice_and_no_retry(self):
+        e=h.oci.exceptions.ServiceError(500, "InternalError", {"opc-request-id":"never-public"}, "Out of host capacity")
+        with patch.object(h,"notify_capacity_request_once") as n,redirect_stdout(io.StringIO()) as out:
+            c=self.exercise("hunt",run_number="2",launch_failure=e)
+        c.launch_instance.assert_called_once()
+        n.assert_called_once_with(e,"FAULT-DOMAIN-3")
+        self.assertNotIn("never-public",out.getvalue())
 
 
 if __name__=="__main__":
