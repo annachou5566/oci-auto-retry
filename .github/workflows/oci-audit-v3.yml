@@ -31,7 +31,7 @@ concurrency:
 jobs:
   validate:
     if: >-
-      ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'audit') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && (inputs.deadline == '' || inputs.deadline == '2026-12-05T05:40:00Z') && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1') }}
+      ${{ github.event_name == 'push' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'audit') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && (inputs.deadline == '' || inputs.deadline == '2026-12-05T05:40:00Z') && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -52,7 +52,7 @@ jobs:
     needs: validate
     # Owner-approved timer or fresh manual hunt with blank deadline; reject other hunt dispatches and reruns.
     if: >-
-      ${{ github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.mode == 'audit') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && (inputs.deadline == '' || inputs.deadline == '2026-12-05T05:40:00Z') && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1')) }}
+      ${{ false && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.mode == 'audit') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'hunt' && (inputs.deadline == '' || inputs.deadline == '2026-12-05T05:40:00Z') && github.actor_id == '248262459' && github.triggering_actor == 'annachou5566' && github.run_attempt == '1')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
