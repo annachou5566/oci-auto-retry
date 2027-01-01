@@ -150,6 +150,17 @@ class Guards(unittest.TestCase):
             self.assertEqual(h.notify_ready(compute,network,inst),"READY")
         compute.update_instance.assert_not_called()
 
+    def test_notify_ready_reports_actual_instance_configuration(self):
+        inst = NS(id="i", compartment_id="c", lifecycle_state="RUNNING",
+                  display_name="arm-server-max", shape_config=NS(ocpus=4.0,memory_in_gbs=24.0),
+                  freeform_tags={h.TAG:h.VERSION})
+        compute, network = MagicMock(), MagicMock()
+        attach = NS(lifecycle_state="ATTACHED",vnic_id="v")
+        network.get_vnic.return_value.data = NS(is_primary=True,public_ip="192.0.2.1")
+        with patch.object(h,"all_rows",return_value=[attach]), patch.dict(os.environ,{"TELEGRAM_BOT_TOKEN":"test","TELEGRAM_CHAT_ID":"test"}), patch.object(h,"telegram",return_value=True) as tg:
+            self.assertEqual(h.notify_ready(compute,network,inst),"READY")
+        self.assertIn("4 OCPU / 24 GB",tg.call_args.args[0])
+
     def test_owned_pending_does_not_report_ready(self):
         inst = NS(lifecycle_state="PROVISIONING",freeform_tags={h.TAG:h.VERSION})
         self.assertEqual(h.notify_ready(MagicMock(),MagicMock(),inst),"PENDING")
@@ -159,8 +170,8 @@ class Guards(unittest.TestCase):
         c.launch_instance.assert_called_once()
         d=c.launch_instance.call_args.args[0]
         self.assertEqual(d.shape,h.SHAPE)
-        self.assertEqual(d.shape_config.ocpus,4)
-        self.assertEqual(d.shape_config.memory_in_gbs,24)
+        self.assertEqual(d.shape_config.ocpus,2)
+        self.assertEqual(d.shape_config.memory_in_gbs,12)
         self.assertEqual(d.source_details.boot_volume_size_in_gbs,106)
         self.assertEqual(d.compartment_id,"free-vps-id")
         self.assertEqual(d.source_details.boot_volume_vpus_per_gb,10)
@@ -169,8 +180,8 @@ class Guards(unittest.TestCase):
         c=self.exercise("hunt",run_number="2")
         c.launch_instance.assert_called_once()
         self.assertEqual(c.launch_instance.call_args.args[0].fault_domain,"FAULT-DOMAIN-3")
-        self.assertEqual(c.launch_instance.call_args.args[0].shape_config.ocpus,4)
-        self.assertEqual(c.launch_instance.call_args.args[0].shape_config.memory_in_gbs,24)
+        self.assertEqual(c.launch_instance.call_args.args[0].shape_config.ocpus,2)
+        self.assertEqual(c.launch_instance.call_args.args[0].shape_config.memory_in_gbs,12)
 
     def test_no_capacity_emits_private_notice_and_no_retry(self):
         e=h.oci.exceptions.ServiceError(500, "InternalError", {"opc-request-id":"never-public"}, "Out of host capacity")

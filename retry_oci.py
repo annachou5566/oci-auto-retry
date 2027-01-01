@@ -14,8 +14,8 @@ import oci
 from hunter_cooldown import rate_limit_deadline, gh, STATE_BRANCH
 
 SHAPE = "VM.Standard.A1.Flex"
-OCPUS = 4
-RAM_GB = 24
+OCPUS = 2
+RAM_GB = 12
 BOOT_GB = 106
 TARGET_COMPARTMENT = "free-vps"
 TARGET_REGION = "ap-singapore-1"
@@ -235,7 +235,14 @@ def notify_ready(compute, network, inst):
         if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
             print("RUNNING with public IP; Telegram not configured. See OCI Console.")
             return "READY"
-        if telegram(f"Oracle OCI Hunter: RUNNING\n{inst.display_name}\n{SHAPE} {OCPUS} OCPU / {RAM_GB} GB / {BOOT_GB} GB boot\nPublic IP: {vnic.public_ip}\nSSH: ssh -i ~/.ssh/ssh-key-2026-12-14.key ubuntu@{vnic.public_ip}\nKey fingerprint: {fp}\nVerify the SSH host key in OCI before connecting."):
+        # Report the actual instance shape, not the current launch target.
+        # A dispatch started before a configuration change may have acquired a different size.
+        actual = getattr(inst, "shape_config", None)
+        cpu = getattr(actual, "ocpus", None)
+        ram = getattr(actual, "memory_in_gbs", None)
+        specs = (f"{cpu:g} OCPU / {ram:g} GB" if cpu is not None and ram is not None
+                 else "Check actual OCPU/RAM in OCI Console")
+        if telegram(f"Oracle OCI Hunter: RUNNING\n{inst.display_name}\n{SHAPE} {specs}\nPublic IP: {vnic.public_ip}\nSSH: ssh -i ~/.ssh/ssh-key-2026-12-14.key ubuntu@{vnic.public_ip}\nKey fingerprint: {fp}\nVerify the SSH host key in OCI before connecting."):
             tags[NOTIFIED] = "yes"
             compute.update_instance(inst.id, oci.core.models.UpdateInstanceDetails(freeform_tags=tags))
             print("RUNNING notification sent.")
