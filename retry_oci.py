@@ -14,8 +14,7 @@ import oci
 from hunter_cooldown import rate_limit_deadline, gh, STATE_BRANCH
 
 SHAPE = "VM.Standard.A1.Flex"
-OCPUS = 2
-RAM_GB = 12
+HUNT_SIZES = ((4, 24), (2, 24), (2, 12))
 BOOT_GB = 106
 TARGET_COMPARTMENT = "free-vps"
 TARGET_REGION = "ap-singapore-1"
@@ -150,9 +149,12 @@ def chosen_ad(ads, preferred, run_number):
     return ordered[(max(1, int(run_number)) - 1) % len(ordered)]
 
 
-def chosen_fault_domain(run_number):
-    # Alternate the explicit FD across scheduled dispatch numbers, never add retries.
-    return "FAULT-DOMAIN-2" if int(run_number) % 2 else "FAULT-DOMAIN-3"
+def chosen_launch_target(run_number):
+    # One launch per permitted dispatch; rotate descending sizes across all three FDs.
+    slot = (max(1, int(run_number)) - 1) % (3 * len(HUNT_SIZES))
+    ocpus, ram_gb = HUNT_SIZES[slot % len(HUNT_SIZES)]
+    fault_domain = f"FAULT-DOMAIN-{slot // len(HUNT_SIZES) + 1}"
+    return ocpus, ram_gb, fault_domain
 
 
 def launch_error(error):
@@ -172,7 +174,7 @@ def launch_request_id(error):
     return None
 
 
-def notify_capacity_request_once(error, fault_domain):
+def notify_capacity_request_once(error, fault_domain, ocpus, ram_gb):
     """Send one private support receipt; claim before delivery to avoid duplicate sends."""
     request_id = launch_request_id(error)
     if not request_id:
@@ -203,7 +205,7 @@ def notify_capacity_request_once(error, fault_domain):
     message = (
         f"OCI A1: request ID for Oracle Support\n"
         f"LaunchInstance | {TARGET_REGION} | {fault_domain}\n"
-        f"{OCPUS} OCPU / {RAM_GB} GB | HTTP {error.status} {error.code} | NO_CAPACITY\n"
+        f"{ocpus} OCPU / {ram_gb} GB | HTTP {error.status} {error.code} | NO_CAPACITY\n"
         f"UTC: {stamp}\n"
         f"opc-request-id: {request_id}"
     )
@@ -293,7 +295,7 @@ def run(cfg, mode, key, fingerprint):
     run_id = os.getenv("GITHUB_RUN_ID") or str(uuid.uuid4())
     run_number = os.getenv("GITHUB_RUN_NUMBER", "1")
     ad = chosen_ad(compatible, os.getenv("OCI_AVAILABILITY_DOMAIN", ""), run_number)
-    fault_domain = chosen_fault_domain(run_number)
+    ocpus, ram_gb, fault_domain = chosen_launch_target(run_number)
     images = all_rows(compute.list_images, tenancy, operating_system="Canonical Ubuntu", shape=SHAPE,
                       sort_by="TIMECREATED", sort_order="DESC", lifecycle_state="AVAILABLE")
     images = [i for i in images if i.compartment_id is None]
@@ -312,7 +314,7 @@ def run(cfg, mode, key, fingerprint):
     details = oci.core.models.LaunchInstanceDetails(
         availability_domain=ad, fault_domain=fault_domain, compartment_id=compartment, shape=SHAPE,
         display_name="arm-server-max",
-        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=OCPUS, memory_in_gbs=RAM_GB),
+        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=ocpus, memory_in_gbs=ram_gb),
         source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=candidates[0].id,
             boot_volume_size_in_gbs=BOOT_GB, boot_volume_vpus_per_gb=10),
         create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subnet_id, assign_public_ip=True),
@@ -327,7 +329,7 @@ def run(cfg, mode, key, fingerprint):
         print("DEPLOYMENT_WINDOW_CLOSED: no launch.")
         return "WINDOW_CLOSED"
     token = launch_token(tenancy, ad, run_id)
-    print(f"Attempt: one A1 launch, {OCPUS} OCPU / {RAM_GB} GB, boot {BOOT_GB} GB, {fault_domain}.")
+    print(f"Attempt: one A1 launch, {ocpus} OCPU / {ram_gb} GB, boot {BOOT_GB} GB, {fault_domain}.")
     try:
         inst = compute.launch_instance(details, opc_retry_token=token,
             retry_strategy=oci.retry.NoneRetryStrategy()).data
@@ -335,7 +337,7 @@ def run(cfg, mode, key, fingerprint):
         status = launch_error(error)
         print(f"{status}: HTTP {error.status}, OCI code {error.code}.")
         if status == "NO_CAPACITY":
-            notify_capacity_request_once(error, fault_domain)
+            notify_capacity_request_once(error, fault_domain, ocpus, ram_gb)
             print("NO_IMMEDIATE_RETRY: wait for the next scheduled attempt.")
             return status
         if status == "RATE_LIMIT":

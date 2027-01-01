@@ -62,18 +62,19 @@ class Guards(unittest.TestCase):
             self.assertIsNone(h.launch_request_id(NS(request_id=value)))
         self.assertIsNone(h.launch_request_id(NS()))
 
-    def test_fault_domain_selection(self):
-        self.assertEqual(h.chosen_fault_domain("1"), "FAULT-DOMAIN-2")
-        self.assertEqual(h.chosen_fault_domain("2"), "FAULT-DOMAIN-3")
-        self.assertEqual(h.chosen_fault_domain("3"), "FAULT-DOMAIN-2")
+    def test_target_rotation_covers_all_nine_pairs(self):
+        expected = [(cpu, ram, f"FAULT-DOMAIN-{fd}")
+                    for fd in (1,2,3) for cpu,ram in ((4,24),(2,24),(2,12))]
+        self.assertEqual([h.chosen_launch_target(str(i)) for i in range(1,10)], expected)
+        self.assertEqual(h.chosen_launch_target("10"), expected[0])
 
     def test_private_request_id_once(self):
         e=h.oci.exceptions.ServiceError(500, "InternalError", {"opc-request-id":"test-abc/def"}, "Out of host capacity")
         env={"GITHUB_REPOSITORY":"owner/repo","GH_TOKEN":"test","TELEGRAM_BOT_TOKEN":"test","TELEGRAM_CHAT_ID":"test"}
         output=io.StringIO()
         with patch.dict(os.environ,env), patch.object(h,"gh",side_effect=[[],{},[{"name":h.REQUEST_NOTICE_MARKER}]]) as gh, patch.object(h,"telegram",return_value=True) as tg, redirect_stdout(output):
-            h.notify_capacity_request_once(e,"FAULT-DOMAIN-2")
-            h.notify_capacity_request_once(e,"FAULT-DOMAIN-3")
+            h.notify_capacity_request_once(e,"FAULT-DOMAIN-2",4,24)
+            h.notify_capacity_request_once(e,"FAULT-DOMAIN-3",2,12)
         self.assertEqual(gh.call_count,3)
         self.assertEqual(gh.call_args_list[1].args[0],"PUT")
         self.assertNotIn("test-abc/def",str(gh.call_args_list))
@@ -81,21 +82,22 @@ class Guards(unittest.TestCase):
         tg.assert_called_once()
         self.assertIn("test-abc/def",tg.call_args.args[0])
         self.assertIn("FAULT-DOMAIN-2",tg.call_args.args[0])
+        self.assertIn("4 OCPU / 24 GB",tg.call_args.args[0])
 
     def test_private_notice_missing_id_or_claim_failure(self):
         env={"GITHUB_REPOSITORY":"owner/repo","GH_TOKEN":"test","TELEGRAM_BOT_TOKEN":"test","TELEGRAM_CHAT_ID":"test"}
         with patch.dict(os.environ,env), patch.object(h,"gh",side_effect=ValueError("private failure")) as gh, patch.object(h,"telegram") as tg:
-            h.notify_capacity_request_once(NS(request_id=None),"FAULT-DOMAIN-2")
+            h.notify_capacity_request_once(NS(request_id=None),"FAULT-DOMAIN-2",4,24)
             gh.assert_not_called()
-            h.notify_capacity_request_once(NS(request_id="test-id",status=500,code="InternalError"),"FAULT-DOMAIN-2")
+            h.notify_capacity_request_once(NS(request_id="test-id",status=500,code="InternalError"),"FAULT-DOMAIN-2",4,24)
             tg.assert_not_called()
 
     def test_private_notice_delivery_failure_still_at_most_once(self):
         env={"GITHUB_REPOSITORY":"owner/repo","GH_TOKEN":"test","TELEGRAM_BOT_TOKEN":"test","TELEGRAM_CHAT_ID":"test"}
         e=NS(request_id="private-id",status=500,code="InternalError")
         with patch.dict(os.environ,env), patch.object(h,"gh",side_effect=[[],{},[{"name":h.REQUEST_NOTICE_MARKER}]]),patch.object(h,"telegram",return_value=False) as tg,redirect_stdout(io.StringIO()) as out:
-            h.notify_capacity_request_once(e,"FAULT-DOMAIN-2")
-            h.notify_capacity_request_once(e,"FAULT-DOMAIN-3")
+            h.notify_capacity_request_once(e,"FAULT-DOMAIN-2",4,24)
+            h.notify_capacity_request_once(e,"FAULT-DOMAIN-3",2,12)
         tg.assert_called_once()
         self.assertNotIn("private-id",out.getvalue())
 
@@ -166,29 +168,28 @@ class Guards(unittest.TestCase):
         self.assertEqual(h.notify_ready(MagicMock(),MagicMock(),inst),"PENDING")
 
     def test_one_launch_and_exact_shape(self):
-        c=self.exercise("hunt")
-        c.launch_instance.assert_called_once()
-        d=c.launch_instance.call_args.args[0]
-        self.assertEqual(d.shape,h.SHAPE)
-        self.assertEqual(d.shape_config.ocpus,2)
-        self.assertEqual(d.shape_config.memory_in_gbs,12)
-        self.assertEqual(d.source_details.boot_volume_size_in_gbs,106)
-        self.assertEqual(d.compartment_id,"free-vps-id")
-        self.assertEqual(d.source_details.boot_volume_vpus_per_gb,10)
-        self.assertTrue(d.create_vnic_details.assign_public_ip)
-        self.assertEqual(d.fault_domain,"FAULT-DOMAIN-2")
-        c=self.exercise("hunt",run_number="2")
-        c.launch_instance.assert_called_once()
-        self.assertEqual(c.launch_instance.call_args.args[0].fault_domain,"FAULT-DOMAIN-3")
-        self.assertEqual(c.launch_instance.call_args.args[0].shape_config.ocpus,2)
-        self.assertEqual(c.launch_instance.call_args.args[0].shape_config.memory_in_gbs,12)
+        expected = [(cpu, ram, f"FAULT-DOMAIN-{fd}")
+                    for fd in (1,2,3) for cpu,ram in ((4,24),(2,24),(2,12))]
+        for number,(cpu,ram,fd) in enumerate(expected,1):
+            with self.subTest(number=number):
+                c=self.exercise("hunt",run_number=str(number))
+                c.launch_instance.assert_called_once()
+                d=c.launch_instance.call_args.args[0]
+                self.assertEqual(d.shape,h.SHAPE)
+                self.assertEqual(d.shape_config.ocpus,cpu)
+                self.assertEqual(d.shape_config.memory_in_gbs,ram)
+                self.assertEqual(d.source_details.boot_volume_size_in_gbs,106)
+                self.assertEqual(d.compartment_id,"free-vps-id")
+                self.assertEqual(d.source_details.boot_volume_vpus_per_gb,10)
+                self.assertTrue(d.create_vnic_details.assign_public_ip)
+                self.assertEqual(d.fault_domain,fd)
 
     def test_no_capacity_emits_private_notice_and_no_retry(self):
         e=h.oci.exceptions.ServiceError(500, "InternalError", {"opc-request-id":"never-public"}, "Out of host capacity")
         with patch.object(h,"notify_capacity_request_once") as n,redirect_stdout(io.StringIO()) as out:
             c=self.exercise("hunt",run_number="2",launch_failure=e)
         c.launch_instance.assert_called_once()
-        n.assert_called_once_with(e,"FAULT-DOMAIN-3")
+        n.assert_called_once_with(e,"FAULT-DOMAIN-1",2,24)
         self.assertNotIn("never-public",out.getvalue())
 
 
